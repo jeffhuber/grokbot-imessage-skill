@@ -90,10 +90,12 @@ jobs:
           }
           DRAFT_CREATED=
           delete_unpublished_draft() {
-            if [ -n "$DRAFT_CREATED" ] &&
-              [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ]; then
+            test -n "$DRAFT_CREATED" || return 0
+            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || true)" = true ]; then
               gh release delete "$GITHUB_REF_NAME" --yes ||
                 echo "::warning::Could not delete draft release $GITHUB_REF_NAME"
+            else
+              echo "::warning::Release $GITHUB_REF_NAME not confirmed as a draft; leaving it in place"
             fi
           }
           trap delete_unpublished_draft EXIT
