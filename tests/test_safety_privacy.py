@@ -787,6 +787,37 @@ class ReadPolicySymlinkTests(unittest.TestCase):
                 self.assertEqual((policy.mode, policy.blocklist), (expected, ("+15551234567",)))
                 self.assertNotIn(self.SECRET.lower(), log_text)
 
+    def test_unsafe_blocklist_fails_closed_for_send_preview_and_send(self) -> None:
+        for kind in ("symlink", "fifo"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                bridge = self._bridge(td)
+                blocked_path = bridge / "contacts" / "blocked_chats.txt"
+                if kind == "symlink":
+                    blocked_path.symlink_to(Path(td) / "elsewhere")
+                else:
+                    os.mkfifo(blocked_path, 0o600)
+                policy, _ = self._load(bridge, "baked", override="blocklist")
+                self.assertTrue(policy.blocklist_unavailable)
+                self.assertTrue(helper.is_blocked("+14155551234", "+14155551234", policy))
+                with mock.patch.object(helper, "is_send_policy_enabled", return_value=True), \
+                        mock.patch.object(helper, "mint_send_nonce", return_value="nonce-1"), \
+                        mock.patch.object(helper, "consume_send_nonce", side_effect=AssertionError("must block before nonce")):
+                    preview = helper.action_send_preview(
+                        {"to": "+14155551234", "text": "hello"},
+                        None,
+                        {"+14155551234": "Alice"},
+                        policy,
+                    )
+                    self.assertTrue(preview["preview"]["blocked"])
+                    self.assertEqual(preview["preview"]["resolved_name"], "")
+                    with self.assertRaisesRegex(ValueError, "refusing to send"):
+                        helper.action_send(
+                            {"to": "+14155551234", "text": "hello", "send_nonce": "nonce-1"},
+                            None,
+                            {"+14155551234": "Alice"},
+                            policy,
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

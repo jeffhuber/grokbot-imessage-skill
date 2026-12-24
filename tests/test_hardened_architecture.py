@@ -221,6 +221,31 @@ print(module.ALLOWLIST_PATH)
         self.assertTrue(helper.chat_filter_matches("262966", "", "262966"))
         self.assertFalse(helper.chat_filter_matches("262966@example.com", "", "262966"))
 
+    def test_short_national_contacts_and_bare_chat_filter_and_index(self) -> None:
+        sg_policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("+6581234567",), blocklist=())
+        self.assertEqual(
+            helper.filter_contacts({"81234567": "SG Bob", "99999999": "Other"}, sg_policy),
+            {"81234567": "SG Bob"},
+        )
+        bare_policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("81234567",), blocklist=())
+        self.assertEqual(helper.filter_contacts({"81234567": "SG Bob"}, bare_policy), {})
+
+        self.assertFalse(helper.chat_filter_matches("6581234567", "", "081234567"))
+        self.assertFalse(helper.chat_filter_matches("61234567", "", "061234567"))
+        self.assertTrue(helper.chat_filter_matches("061234567", "", "061234567"))
+        self.assertTrue(helper.chat_filter_matches("+39061234567", "", "061234567"))
+        self.assertFalse(helper.chat_filter_matches("+3961234567", "", "061234567"))
+        self.assertTrue(helper.chat_filter_matches("+447700900123", "", "07700 900123"))
+        self.assertFalse(helper.chat_filter_matches("79123456789", "", "8 912 345 6789"))
+        self.assertTrue(helper.chat_filter_matches("+79123456789", "", "8 912 345 6789"))
+
+        contacts = {"+447700900123": "UK Alice"}
+        self.assertEqual(helper.lookup_name("07700 900123", "", contacts), "UK Alice")
+        with mock.patch.object(helper, "_split_cc", side_effect=AssertionError("should reuse index")):
+            self.assertEqual(helper.lookup_name("07700 900123", "", contacts), "UK Alice")
+        ambiguous = {"+447700900123": "UK Alice", "+337700900123": "FR Bob"}
+        self.assertEqual(helper.lookup_name("07700 900123", "", ambiguous), "")
+
     def test_configure_allowlist_validates_country_code_for_non_nanp(self) -> None:
         import importlib.util
 

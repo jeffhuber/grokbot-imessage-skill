@@ -249,7 +249,7 @@ import subprocess  # noqa: E402  — used only by send actions, keep the import 
 # Secure runtime filesystem access
 # ---------------------------------------------------------------------------
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_FILE_NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+_FILE_NOFOLLOW_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
 
 
 class UnsafeRuntimePath(RuntimeError):
@@ -691,6 +691,37 @@ def load_contacts() -> dict[str, str]:
     return handle_to_name
 
 
+_NATIONAL_INDEX_CACHE: tuple[dict[str, str], int, dict[tuple[str, str], set[str]]] | None = None
+
+
+def _national_contact_index(contacts: dict[str, str]) -> dict[tuple[str, str], set[str]]:
+    """Build or reuse a national-number lookup index for country-coded contacts."""
+    global _NATIONAL_INDEX_CACHE
+    cached = _NATIONAL_INDEX_CACHE
+    if cached is not None and cached[0] is contacts and cached[1] == len(contacts):
+        return cached[2]
+    index: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for key, name in contacts.items():
+        if not key.startswith("+"):
+            continue
+        e164 = key[1:]
+        if not e164 or e164[0] in "01":
+            continue
+        cc, national = _split_cc(e164)
+        if len(e164) < _MIN_INTL_PHONE_DIGITS or len(national) < _MIN_NATIONAL_DIGITS:
+            continue
+        if len(e164) + 3 >= 12:
+            index[("exact", "011" + e164)].add(name)
+        if cc in _TRUNK_PREFIX:
+            index[("exact", _TRUNK_PREFIX[cc] + national)].add(name)
+        if cc in _KEEP_ZERO_CC:
+            index[("exact", national)].add(name)
+        else:
+            index[("stripped", national)].add(name)
+    _NATIONAL_INDEX_CACHE = (contacts, len(contacts), index)
+    return index
+
+
 def _national_contact_name(h: str, contacts: dict[str, str]) -> str:
     """Display name for a national handle ("07700 900123"): the one name among
     country-coded Contacts numbers it is the national form of.
@@ -702,12 +733,10 @@ def _national_contact_name(h: str, contacts: dict[str, str]) -> str:
         or len(_phone_digits(h).lstrip("0")) < _MIN_NATIONAL_DIGITS
     ):
         return ""
-    names = {
-        name
-        for key, name in contacts.items()
-        if key.startswith("+") and _national_matches(h, key[1:])
-    }
-    return names.pop() if len(names) == 1 else ""
+    digits = _phone_digits(h)
+    index = _national_contact_index(contacts)
+    names = index.get(("exact", digits), set()) | index.get(("stripped", digits.lstrip("0")), set())
+    return next(iter(names)) if len(names) == 1 else ""
 
 
 def _national_matches(h: str, e164: str) -> bool:
@@ -839,6 +868,7 @@ class PrivacyPolicy:
     mode: str
     blocklist: tuple[str, ...]
     allowlist: tuple[str, ...]
+    blocklist_unavailable: bool = False
 
 
 def _list_file_ok(path: Path, metadata: os.stat_result, require_root_owner: bool, require_uid_owner: bool) -> bool:
@@ -979,7 +1009,7 @@ def load_privacy_policy() -> PrivacyPolicy:
     try:
         blocklist = _load_list(BLOCKLIST_PATH, require_uid_owner=require_uid, strict=True)
     except UnsafeRuntimePath:  # an unsafe blocklist must not widen access
-        return PrivacyPolicy(mode="allowlist", blocklist=(), allowlist=())
+        return PrivacyPolicy(mode="allowlist", blocklist=(), allowlist=(), blocklist_unavailable=True)
     return PrivacyPolicy(
         mode=mode,
         blocklist=blocklist,
@@ -1219,11 +1249,18 @@ def _matches_list(
                 return True
             if strict_bare:
                 # Bare keys over 10 digits ("447700900123") carry their country:
-                # compare whole numbers, never the last 10 digits.
+                # compare whole numbers, never the last 10 digits. Short national
+                # Contacts keys ("81234567") match qualified allowlist entries ("+6581234567").
                 wants = [w for w in (_phone_e164(n) for n in numbers) if w]
                 if any(
-                    _is_bare_long(h)
-                    and any(_phone_digits(h) == w or _national_matches(h, w) for w in wants)
+                    (
+                        _is_bare_long(h)
+                        and any(_phone_digits(h) == w or _national_matches(h, w) for w in wants)
+                    )
+                    or (
+                        not _is_phone_handle(h)
+                        and any(_national_matches(h, w) for w in wants)
+                    )
                     for h in handles
                 ):
                     return True
@@ -1306,7 +1343,7 @@ def is_contact_visible(handle: str, policy: PrivacyPolicy | list[str]) -> bool:
     last-10-digit keys (country unknown) match phone entries by last 10 digits. Message read access is still
     decided by `is_read_allowed`."""
     resolved = _coerce_policy(policy)
-    if _matches_list(handle, handle, resolved.blocklist, exact_phone=False):
+    if resolved.blocklist_unavailable or _matches_list(handle, handle, resolved.blocklist, exact_phone=False):
         return False
     if resolved.mode == "allowlist":
         if _has_country_code(handle):
@@ -1319,7 +1356,10 @@ def is_contact_visible(handle: str, policy: PrivacyPolicy | list[str]) -> bool:
 
 
 def is_blocked(chat_id: str, sender: str, policy: PrivacyPolicy | list[str]) -> bool:
-    return _matches_list(chat_id, sender, _coerce_policy(policy).blocklist, exact_phone=False)
+    resolved = _coerce_policy(policy)
+    if resolved.blocklist_unavailable:
+        return True
+    return _matches_list(chat_id, sender, resolved.blocklist, exact_phone=False)
 
 
 def is_read_allowed(chat_id: str, sender: str, policy: PrivacyPolicy | list[str]) -> bool:
@@ -1889,19 +1929,18 @@ def chat_filter_matches(chat_id: str, sender: str, chat_filter: str) -> bool:
         want = _phone_digits(chat_filter)
         numbers = [_phone_e164(h) or _phone_digits(h) for h in phones]
         if want.startswith("0") and len(want.lstrip("0")) >= _MIN_INTL_PHONE_DIGITS:
-            # A national number with a trunk 0: only that country's number.
+            # A national number with a trunk 0: compare bare handles without
+            # dropping significant zeros; only split country-qualified handles.
             return any(
-                (not _qualified_digits(h) and _phone_digits(h).lstrip("0") == want.lstrip("0"))
-                or _national_matches(
-                    chat_filter, _phone_e164(h) or _phone_digits(h)
-                )
+                (not _qualified_digits(h) and _phone_digits(h) == want)
+                or _national_matches(chat_filter, _phone_e164(h))
                 for h in phones
             )
         if len(want) < _MIN_INTL_PHONE_DIGITS:
             return any(want in n for n in numbers)  # partial, e.g. an area code
         return any(n.endswith(want) for n in numbers) or any(
             # National forms with other trunk prefixes ("8 912 ..." for +7).
-            _national_matches(chat_filter, _phone_e164(h) or _phone_digits(h))
+            _national_matches(chat_filter, _phone_e164(h))
             for h in phones
         )
     lowered = chat_filter.lower()
@@ -2392,6 +2431,8 @@ def action_send(params, conn, contacts, privacy_policy):
     service = validate_service(params.get("service"))
 
     if is_blocked(to, to, privacy_policy):
+        if _coerce_policy(privacy_policy).blocklist_unavailable:
+            raise ValueError("refusing to send: contacts/blocked_chats.txt is unavailable")
         raise ValueError(
             f"refusing to send: {to!r} is in contacts/blocked_chats.txt"
         )
