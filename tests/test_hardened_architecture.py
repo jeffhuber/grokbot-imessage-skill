@@ -229,6 +229,15 @@ print(module.ALLOWLIST_PATH)
         )
         bare_policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("81234567",), blocklist=())
         self.assertEqual(helper.filter_contacts({"81234567": "SG Bob"}, bare_policy), {})
+        fr_policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("+33 6 12 34 56 78",), blocklist=())
+        self.assertEqual(
+            helper.filter_contacts({"0612345678": "FR Alice", "2125550123": "US Bob"}, fr_policy),
+            {"0612345678": "FR Alice"},
+        )
+
+        self.assertFalse(helper.chat_filter_matches("2125550123", "", "1212"))
+        self.assertTrue(helper.chat_filter_matches("+12125550123", "", "1212"))
+        self.assertTrue(helper.chat_filter_matches("2125550123", "", "212"))
 
         self.assertFalse(helper.chat_filter_matches("6581234567", "", "081234567"))
         self.assertFalse(helper.chat_filter_matches("61234567", "", "061234567"))

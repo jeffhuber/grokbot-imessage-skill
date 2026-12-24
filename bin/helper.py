@@ -1249,18 +1249,14 @@ def _matches_list(
                 return True
             if strict_bare:
                 # Bare keys over 10 digits ("447700900123") carry their country:
-                # compare whole numbers, never the last 10 digits. Short national
-                # Contacts keys ("81234567") match qualified allowlist entries ("+6581234567").
+                # compare whole numbers, never the last 10 digits. Bare national
+                # Contacts keys ("81234567", "06 12 34 56 78") match qualified
+                # allowlist entries ("+6581234567", "+33 6 12 34 56 78");
+                # _national_matches already excludes qualified and bare NANP handles.
                 wants = [w for w in (_phone_e164(n) for n in numbers) if w]
                 if any(
-                    (
-                        _is_bare_long(h)
-                        and any(_phone_digits(h) == w or _national_matches(h, w) for w in wants)
-                    )
-                    or (
-                        not _is_phone_handle(h)
-                        and any(_national_matches(h, w) for w in wants)
-                    )
+                    (_is_bare_long(h) and any(_phone_digits(h) == w for w in wants))
+                    or any(_national_matches(h, w) for w in wants)
                     for h in handles
                 ):
                     return True
@@ -1937,7 +1933,7 @@ def chat_filter_matches(chat_id: str, sender: str, chat_filter: str) -> bool:
                 for h in phones
             )
         if len(want) < _MIN_INTL_PHONE_DIGITS:
-            return any(want in n for n in numbers)  # partial, e.g. an area code
+            return any(want in _phone_digits(h) for h in phones)  # partial, e.g. an area code
         return any(n.endswith(want) for n in numbers) or any(
             # National forms with other trunk prefixes ("8 912 ..." for +7).
             _national_matches(chat_filter, _phone_e164(h))
