@@ -84,9 +84,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          REMOTE_TAG_OID="$(git ls-remote origin "refs/tags/$GITHUB_REF_NAME" | awk '{ print $1 }')"
-          test -n "$TAG_OID"
-          test "$REMOTE_TAG_OID" = "$TAG_OID"
+          check_tag_unchanged() {
+            test -n "$TAG_OID"
+            test "$(git ls-remote origin "refs/tags/$GITHUB_REF_NAME" | awk '{ print $1 }')" = "$TAG_OID"
+          }
+          check_tag_unchanged
           gh release create "$GITHUB_REF_NAME" --draft --generate-notes --verify-tag
           gh release upload "$GITHUB_REF_NAME" dist/*
+          check_tag_unchanged
           gh release edit "$GITHUB_REF_NAME" --draft=false
