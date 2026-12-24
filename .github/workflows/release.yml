@@ -88,8 +88,18 @@ jobs:
             test -n "$TAG_OID"
             test "$(git ls-remote origin "refs/tags/$GITHUB_REF_NAME" | awk '{ print $1 }')" = "$TAG_OID"
           }
+          DRAFT_CREATED=
+          delete_unpublished_draft() {
+            if [ -n "$DRAFT_CREATED" ]; then
+              gh release delete "$GITHUB_REF_NAME" --yes ||
+                echo "::warning::Could not delete draft release $GITHUB_REF_NAME"
+            fi
+          }
+          trap delete_unpublished_draft EXIT
           check_tag_unchanged
           gh release create "$GITHUB_REF_NAME" --draft --generate-notes --verify-tag
+          DRAFT_CREATED=1
           gh release upload "$GITHUB_REF_NAME" dist/*
           check_tag_unchanged
           gh release edit "$GITHUB_REF_NAME" --draft=false
+          DRAFT_CREATED=
