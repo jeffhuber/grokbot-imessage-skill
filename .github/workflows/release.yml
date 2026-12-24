@@ -15,14 +15,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify signed annotated tag
+      - name: Verify maintainer-signed tag matches release commit
+        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_SIGNER_FINGERPRINTS: 03478607F1B3BD8AF547DDA34A5795C55D421695
         run: |
-          TAG_OBJECT="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq '.object.sha')"
-          VERIFIED="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$TAG_OBJECT" \
-            --jq '.verification.verified == true and .verification.reason == "valid"')"
-          test "$VERIFIED" = "true"
+          set -euo pipefail
+          TAG_REF="refs/tags/$GITHUB_REF_NAME"
+          git fetch --no-tags --depth=1 --force origin "+$TAG_REF:$TAG_REF"
+          MAIN_REFSPEC="+refs/heads/main:refs/remotes/origin/main"
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --no-tags --unshallow origin "$MAIN_REFSPEC"
+          else
+            git fetch --no-tags origin "$MAIN_REFSPEC"
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          test "$(git cat-file -t "$TAG_REF")" = tag
+          test "$(git cat-file tag "$TAG_REF" | sed -n 's/^tag //p' | head -n 1)" = "$GITHUB_REF_NAME"
+          test "$(git rev-parse "$TAG_REF^{commit}")" = "$GITHUB_SHA"
+          command -v gpg >/dev/null || brew install gnupg
+          export GNUPGHOME="$RUNNER_TEMP/release-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          git show refs/remotes/origin/main:.github/release-signing-keys.asc | gpg --batch --quiet --import
+          STATUS="$(git verify-tag --raw "$TAG_REF" 2>&1)"
+          grep -q '^\[GNUPG:\] GOODSIG ' <<<"$STATUS"
+          SIGNER="$(awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print $12 }' <<<"$STATUS")"
+          test -n "$SIGNER"
+          for FPR in $RELEASE_SIGNER_FINGERPRINTS; do
+            if [ "$SIGNER" = "$FPR" ]; then
+              echo "TAG_OID=$(git rev-parse "$TAG_REF")" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::Tag $GITHUB_REF_NAME is not signed by a pinned release key"
+          exit 1
       - name: Verify tag and source versions
         run: IMESSAGE_TEST_PYTHON="$(command -v python3)" ./tools/test.sh "$GITHUB_REF_NAME"
       - name: Run release checks
@@ -53,9 +79,30 @@ jobs:
             -o "dist/$PREFIX.zip" "$GITHUB_SHA"
           (cd dist && shasum -a 256 "$PREFIX.tar.gz" "$PREFIX.zip" > SHA256SUMS)
       - name: Publish GitHub release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          check_tag_unchanged() {
+            test -n "$TAG_OID"
+            test "$(git ls-remote origin "refs/tags/$GITHUB_REF_NAME" | awk '{ print $1 }')" = "$TAG_OID"
+          }
+          DRAFT_CREATED=
+          delete_unpublished_draft() {
+            test -n "$DRAFT_CREATED" || return 0
+            if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || true)" = true ]; then
+              gh release delete "$GITHUB_REF_NAME" --yes ||
+                echo "::warning::Could not delete draft release $GITHUB_REF_NAME"
+            else
+              echo "::warning::Release $GITHUB_REF_NAME not confirmed as a draft; leaving it in place"
+            fi
+          }
+          trap delete_unpublished_draft EXIT
+          check_tag_unchanged
           gh release create "$GITHUB_REF_NAME" --draft --generate-notes --verify-tag
+          DRAFT_CREATED=1
           gh release upload "$GITHUB_REF_NAME" dist/*
+          check_tag_unchanged
           gh release edit "$GITHUB_REF_NAME" --draft=false
+          DRAFT_CREATED=
