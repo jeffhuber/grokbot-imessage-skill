@@ -23,19 +23,29 @@ jobs:
           set -euo pipefail
           TAG_REF="refs/tags/$GITHUB_REF_NAME"
           git fetch --no-tags --depth=1 --force origin "+$TAG_REF:$TAG_REF"
+          MAIN_REFSPEC="+refs/heads/main:refs/remotes/origin/main"
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --no-tags --unshallow origin "$MAIN_REFSPEC"
+          else
+            git fetch --no-tags origin "$MAIN_REFSPEC"
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
           test "$(git cat-file -t "$TAG_REF")" = tag
           test "$(git cat-file tag "$TAG_REF" | sed -n 's/^tag //p' | head -n 1)" = "$GITHUB_REF_NAME"
           test "$(git rev-parse "$TAG_REF^{commit}")" = "$GITHUB_SHA"
           command -v gpg >/dev/null || brew install gnupg
           export GNUPGHOME="$RUNNER_TEMP/release-gnupg"
           mkdir -m 700 "$GNUPGHOME"
-          gpg --batch --quiet --import .github/release-signing-keys.asc
+          git show refs/remotes/origin/main:.github/release-signing-keys.asc | gpg --batch --quiet --import
           STATUS="$(git verify-tag --raw "$TAG_REF" 2>&1)"
           grep -q '^\[GNUPG:\] GOODSIG ' <<<"$STATUS"
           SIGNER="$(awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" { print $12 }' <<<"$STATUS")"
           test -n "$SIGNER"
           for FPR in $RELEASE_SIGNER_FINGERPRINTS; do
-            if [ "$SIGNER" = "$FPR" ]; then exit 0; fi
+            if [ "$SIGNER" = "$FPR" ]; then
+              echo "TAG_OID=$(git rev-parse "$TAG_REF")" >> "$GITHUB_ENV"
+              exit 0
+            fi
           done
           echo "::error::Tag $GITHUB_REF_NAME is not signed by a pinned release key"
           exit 1
@@ -69,9 +79,14 @@ jobs:
             -o "dist/$PREFIX.zip" "$GITHUB_SHA"
           (cd dist && shasum -a 256 "$PREFIX.tar.gz" "$PREFIX.zip" > SHA256SUMS)
       - name: Publish GitHub release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          REMOTE_TAG_OID="$(git ls-remote origin "refs/tags/$GITHUB_REF_NAME" | awk '{ print $1 }')"
+          test -n "$TAG_OID"
+          test "$REMOTE_TAG_OID" = "$TAG_OID"
           gh release create "$GITHUB_REF_NAME" --draft --generate-notes --verify-tag
           gh release upload "$GITHUB_REF_NAME" dist/*
           gh release edit "$GITHUB_REF_NAME" --draft=false

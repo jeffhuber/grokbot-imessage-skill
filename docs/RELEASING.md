@@ -4,12 +4,14 @@
 
 Releases require an annotated tag signed by a pinned maintainer key. Before
 building, the Release workflow checks that the tag object points at the exact
-commit being published and verifies its signature against an isolated keyring
-built only from `.github/release-signing-keys.asc`, accepting only the primary
-key fingerprints in `RELEASE_SIGNER_FINGERPRINTS` in
+commit being published and that this commit is on `main`. It then verifies the
+signature against an isolated keyring built only from
+`.github/release-signing-keys.asc` as it exists on `main`, accepting only the
+primary key fingerprints in `RELEASE_SIGNER_FINGERPRINTS` in
 `.github/workflows/release.yml`. A GitHub "Verified" badge from any other key
-is not enough. To add or rotate a release key, update both in a reviewed pull
-request to `main`.
+is not enough. Right before publishing, the workflow also checks that the
+remote tag still points at the verified tag object. To add or rotate a release
+key, update both in a reviewed pull request to `main`.
 
 Because the workflow runs from the tagged commit, also keep an active tag
 ruleset that restricts creating, updating, and deleting `v*` tags to
