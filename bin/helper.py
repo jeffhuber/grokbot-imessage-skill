@@ -572,7 +572,7 @@ def _contact_keys(h: str) -> list[str]:
         if cc == "1" and len(key) < 11:
             return [key]
         keys = [key, key[1:]]  # Contacts saved bare: all digits first
-        if cc != "1" and not national.startswith("0") and len(national) >= _MIN_NATIONAL_DIGITS:
+        if cc != "1" and cc not in _KEEP_ZERO_CC and not national.startswith("0") and len(national) >= _MIN_NATIONAL_DIGITS:
             keys.append("0" + national)  # Contacts saved with a trunk 0
         if cc != "1" and len(national) >= _MIN_NATIONAL_DIGITS and len(national) != 10:
             keys.append(national)  # national numbers saved bare ("8123 4567")
@@ -691,17 +691,18 @@ def load_contacts() -> dict[str, str]:
     return handle_to_name
 
 
-_NATIONAL_INDEX_CACHE: tuple[dict[str, str], int, dict[tuple[str, str], set[str]]] | None = None
+_NATIONAL_INDEX_CACHE: tuple[tuple[tuple[str, str], ...], dict[tuple[str, str], set[str]]] | None = None
 
 
 def _national_contact_index(contacts: dict[str, str]) -> dict[tuple[str, str], set[str]]:
     """Build or reuse a national-number lookup index for country-coded contacts."""
     global _NATIONAL_INDEX_CACHE
+    snapshot = tuple(contacts.items())
     cached = _NATIONAL_INDEX_CACHE
-    if cached is not None and cached[0] is contacts and cached[1] == len(contacts):
-        return cached[2]
+    if cached is not None and cached[0] == snapshot:
+        return cached[1]
     index: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for key, name in contacts.items():
+    for key, name in snapshot:
         if not key.startswith("+"):
             continue
         e164 = key[1:]
@@ -718,18 +719,20 @@ def _national_contact_index(contacts: dict[str, str]) -> dict[tuple[str, str], s
             index[("exact", national)].add(name)
         else:
             index[("stripped", national)].add(name)
-    _NATIONAL_INDEX_CACHE = (contacts, len(contacts), index)
+    _NATIONAL_INDEX_CACHE = (snapshot, index)
     return index
 
 
-def _national_contact_name(h: str, contacts: dict[str, str]) -> str:
+def _national_contact_name(
+    h: str, contacts: dict[str, str], *, allow_nanp: bool = False
+) -> str:
     """Display name for a national handle ("07700 900123"): the one name among
     country-coded Contacts numbers it is the national form of.
     Display only; never used for authorization."""
     if (
         _qualified_digits(h)
         or not _PHONE_HANDLE_RE.fullmatch(_clean_phone(h))
-        or (_phone_e164(h) and not _phone_digits(h).startswith("0"))
+        or (not allow_nanp and _phone_e164(h) and not _phone_digits(h).startswith("0"))
         or len(_phone_digits(h).lstrip("0")) < _MIN_NATIONAL_DIGITS
     ):
         return ""
@@ -782,7 +785,7 @@ def lookup_name(chat_id: str, sender: str, contacts: dict[str, str]) -> str:
             if n:
                 return n
     for candidate in (chat_id, sender):
-        n = _national_contact_name(candidate or "", contacts)
+        n = _national_contact_name(candidate or "", contacts, allow_nanp=True)
         if n:
             return n
     return ""
