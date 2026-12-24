@@ -253,7 +253,8 @@ class ProductModeTests(unittest.TestCase):
             helper.WRAPPER_MODE = "product"
             helper.ALLOWLIST_PATH = allowed_file
 
-            policy = helper.load_privacy_policy()
+            with mock.patch.object(helper, "BLOCKLIST_PATH", policy_dir / "blocked_chats.txt"):
+                policy = helper.load_privacy_policy()
             self.assertEqual(len(policy.allowlist), 1)
         finally:
             helper.WRAPPER_MODE = old_wrapper_mode
