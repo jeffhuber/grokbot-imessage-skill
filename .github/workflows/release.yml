@@ -22,6 +22,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG_REF="refs/tags/$GITHUB_REF_NAME"
+          git fetch --no-tags --depth=1 --force origin "+$TAG_REF:$TAG_REF"
           test "$(git cat-file -t "$TAG_REF")" = tag
           test "$(git cat-file tag "$TAG_REF" | sed -n 's/^tag //p' | head -n 1)" = "$GITHUB_REF_NAME"
           test "$(git rev-parse "$TAG_REF^{commit}")" = "$GITHUB_SHA"
