@@ -6,6 +6,10 @@ version reported by the `status` action.
 
 ## Unreleased
 
+- Security: The Release workflow now verifies the tag signature against pinned
+  maintainer keys in `.github/release-signing-keys.asc` and requires the signed
+  tag to point at the exact commit being published.
+
 ## 1.4.8 - 2026-09-13
 
 - Fixed `configure_allowlist.py` to work with hardened install layout where the

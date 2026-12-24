@@ -2,9 +2,20 @@
 
 ## Prerequisites
 
-Releases require a GPG-signed annotated tag. The Release workflow verifies the
-tag signature before building and publishing artifacts. If you haven't set up
-GPG signing yet, follow the setup instructions below.
+Releases require an annotated tag signed by a pinned maintainer key. Before
+building, the Release workflow checks that the tag object points at the exact
+commit being published and verifies its signature against an isolated keyring
+built only from `.github/release-signing-keys.asc`, accepting only the primary
+key fingerprints in `RELEASE_SIGNER_FINGERPRINTS` in
+`.github/workflows/release.yml`. A GitHub "Verified" badge from any other key
+is not enough. To add or rotate a release key, update both in a reviewed pull
+request to `main`.
+
+Because the workflow runs from the tagged commit, also keep an active tag
+ruleset that restricts creating, updating, and deleting `v*` tags to
+maintainers, so nobody else can push a tag at a commit with an edited workflow.
+
+If you haven't set up GPG signing yet, follow the setup instructions below.
 
 ### GPG Key Setup (one-time)
 
@@ -100,7 +111,8 @@ wrapper around `git tag -s` with pre-flight checks.
    absolute path to exercise another supported interpreter.
 3. Merge the release preparation commit to `main`.
 4. Create and push a signed annotated tag: `git tag -s vX.Y.Z -m "vX.Y.Z"` and
-   `git push origin vX.Y.Z`. GitHub must report the tag signature as verified.
+   `git push origin vX.Y.Z`. The tag must be signed by a key pinned in
+   `.github/release-signing-keys.asc`.
 5. The Release workflow reruns the macOS checks, creates a draft release,
    uploads `.tar.gz` and `.zip` source archives plus `SHA256SUMS`, then
    publishes. Repository release immutability must be enabled before the tag is
