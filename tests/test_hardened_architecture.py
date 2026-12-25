@@ -264,7 +264,19 @@ print(module.ALLOWLIST_PATH)
         fr_block = helper.PrivacyPolicy(mode="blocklist", allowlist=(), blocklist=("06 12 34 56 78",))
         self.assertTrue(helper.is_blocked("612345678", "", fr_block))
         self.assertFalse(helper.is_blocked("612345678@evil.com", "", fr_block))
-        self.assertEqual(helper.resolve_chat_filter("SG Bob", {"81234567": "SG Bob"}), "81234567")
+        sg_filter = helper.resolve_chat_filter("SG Bob", {"81234567": "SG Bob"})
+        self.assertEqual(sg_filter, "national:81234567")
+        self.assertTrue(helper.chat_filter_matches("81234567", "", sg_filter))
+        self.assertTrue(helper.chat_filter_matches("+6581234567", "", sg_filter))
+        self.assertFalse(helper.chat_filter_matches("+141581234567", "", sg_filter))
+        nanp11 = helper._normalize_handle("12125550123")
+        self.assertEqual(nanp11, "+12125550123")
+        uk_allow = helper.PrivacyPolicy(mode="allowlist", allowlist=("+442125550123",), blocklist=())
+        self.assertFalse(helper.is_contact_visible(nanp11, uk_allow))
+        fo_block = helper.PrivacyPolicy(mode="blocklist", allowlist=(), blocklist=("+298123456",))
+        self.assertTrue(helper.is_blocked("298123456", "", fo_block))
+        self.assertFalse(helper.is_blocked("298123456@evil.com", "", fo_block))
+        self.assertTrue(helper.chat_filter_matches("447700900123", "", "07700900123"))
         open_policy = helper.PrivacyPolicy(mode="blocklist", allowlist=(), blocklist=())
         with mock.patch.object(helper, "bridge_role", return_value="host"):
             res = helper.action_contacts_lookup({"name": "UK"}, None, {"07700900123": "UK Bare"}, open_policy)
@@ -288,6 +300,8 @@ print(module.ALLOWLIST_PATH)
             mod.validate_entry("11 91234 5678")
         with self.assertRaises(ValueError):
             mod.validate_entry("415-155-1234")
+        with self.assertRaises(ValueError):
+            mod.validate_entry("++442071234567")
 
     def test_group_chat_ids_must_not_match_via_phone_last10(self) -> None:
         """Group chat IDs with 10+ digits must not collide with phone numbers."""

@@ -550,9 +550,10 @@ def _normalize_handle(h: str) -> str:
     qualified = _qualified_digits(s)
     if len(qualified) >= _MIN_INTL_PHONE_DIGITS:
         return "+" + qualified
-    if len(digits) > 10 and not _phone_e164(s):
-        return digits  # bare international or national: keep every digit
-    if len(digits) >= 10:
+    if len(digits) > 10:
+        e164 = _phone_e164(s)
+        return "+" + e164 if e164 else digits  # bare 11-digit NANP keeps +1; other >10 keeps all digits
+    if len(digits) == 10:
         return digits[-10:]
     if len(digits) >= _MIN_NATIONAL_DIGITS and _PHONE_HANDLE_RE.fullmatch(_clean_phone(s)):
         return digits  # short national number ("8123 4567"): display-name lookup only
@@ -1301,9 +1302,19 @@ def _matches_list(
                 ):
                     return True
             else:
-                # Short national handles ("81234567" for "+65 8123 4567") fail closed.
+                # Short national handles ("81234567" for "+65 8123 4567") and bare
+                # short-international handles ("298123456" for "+298 123456") fail closed.
                 wants = [q for q in (_qualified_digits(n) for n in numbers) if q]
-                if any(_national_matches(h, w) for h in handles for w in wants):
+                if any(
+                    _national_matches(h, w)
+                    or (
+                        not _qualified_digits(h)
+                        and _PHONE_HANDLE_RE.fullmatch(_clean_phone(h))
+                        and _phone_digits(h) == w
+                    )
+                    for h in handles
+                    for w in wants
+                ):
                     return True
                 # National entries ("06 12 34 56 78") block their +CC handles.
                 if any(
@@ -1900,6 +1911,9 @@ def _short_bare_key(key: str) -> bool:
     return key.isdigit() and len(key) < 10
 
 
+_SHORT_NATIONAL_FILTER_PREFIX = "national:"
+
+
 def resolve_chat_filter(q: str, contacts: dict[str, str]) -> str:
     """Return a filter for `chat_filter_matches`.
 
@@ -1941,13 +1955,29 @@ def resolve_chat_filter(q: str, contacts: dict[str, str]) -> str:
             if not short_match and len(key) >= _MIN_INTL_PHONE_DIGITS:
                 short_match = key
     if short_match:
-        return short_match
+        return _SHORT_NATIONAL_FILTER_PREFIX + short_match
     # No match — fall through to raw substring match, which usually fails.
     return q
 
 
 def chat_filter_matches(chat_id: str, sender: str, chat_filter: str) -> bool:
     handles = [h for h in (chat_id or "", sender or "") if h]
+    if chat_filter.startswith(_SHORT_NATIONAL_FILTER_PREFIX):
+        short_digits = chat_filter[len(_SHORT_NATIONAL_FILTER_PREFIX):]
+        if not short_digits.isdigit() or len(short_digits) < _MIN_NATIONAL_DIGITS:
+            return False
+        phones = [
+            h
+            for h in handles
+            if _PHONE_HANDLE_RE.fullmatch(_clean_phone(h))
+            and not _UUID_RE.search(h)
+            and not h.lower().startswith("urn:")
+        ]
+        return any(
+            (not _qualified_digits(h) and _phone_digits(h) == short_digits)
+            or _national_matches(short_digits, _phone_e164(h))
+            for h in phones
+        )
     if (
         "@" in chat_filter
         or _GROUP_ID_RE.fullmatch(chat_filter)
@@ -1985,10 +2015,17 @@ def chat_filter_matches(chat_id: str, sender: str, chat_filter: str) -> bool:
         numbers = [_phone_e164(h) or _phone_digits(h) for h in phones]
         if want.startswith("0") and len(want.lstrip("0")) >= _MIN_INTL_PHONE_DIGITS:
             # A national number with a trunk 0: compare bare handles without
-            # dropping significant zeros; only split country-qualified handles.
+            # dropping significant zeros; only split country-qualified handles
+            # or bare international handles (>10 digits, e.g. 447700900123).
             return any(
                 (not _qualified_digits(h) and _phone_digits(h) == want)
                 or _national_matches(chat_filter, _phone_e164(h))
+                or (
+                    not _qualified_digits(h)
+                    and not _phone_e164(h)
+                    and len(_phone_digits(h)) > 10
+                    and _national_matches(chat_filter, _phone_digits(h))
+                )
                 for h in phones
             )
         if len(want) < _MIN_INTL_PHONE_DIGITS:
