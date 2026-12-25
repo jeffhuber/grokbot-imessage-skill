@@ -16,7 +16,7 @@ from pathlib import Path
 
 PRODUCT_ROOT = Path("/Library/Application Support/GrokBotIMessage")
 HEADER = "# Root-owned read allowlist. Managed by configure_allowlist.py.\n"
-PHONE_RE = re.compile(r"^[+0-9().\- ]+$")
+PHONE_RE = re.compile(r"^[ (]*(?:\+[ (]*)?[0-9][0-9().\- ]*$")
 EMAIL_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
 EMAIL_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 EMAIL_RE = re.compile(
@@ -55,12 +55,32 @@ def validate_entry(value: str) -> str:
     entry = value.strip()
     if not entry or len(entry) > 200 or any(ord(char) < 32 for char in entry):
         raise ValueError("entry must be 1..200 characters with no control characters")
-    digits = re.sub(r"[^0-9]", "", entry)
-    if PHONE_RE.fullmatch(entry) and len(digits) >= 10:
-        return entry
+    if PHONE_RE.fullmatch(entry):
+        if _phone_has_country(entry):
+            return entry
+        raise ValueError(
+            "phone numbers outside the US/Canada need a country code, e.g. +44 7700 900123"
+        )
     if EMAIL_RE.fullmatch(entry) or CHAT_RE.fullmatch(entry):
         return entry
     raise ValueError("entry must be a phone number, email address, or chat identifier")
+
+
+def _phone_has_country(entry: str) -> bool:
+    """Mirror helper._phone_e164: +CC/00CC, or an unambiguous bare NANP number."""
+    digits = re.sub(r"[^0-9]", "", entry)
+    if entry.lstrip("( ").startswith("+"):
+        return len(digits) >= 7
+    if digits.startswith("00"):
+        return len(digits) - 2 >= 7
+    if len(digits) == 10:
+        return digits[0] in "23456789" and digits[3] in "23456789"
+    return (
+        len(digits) == 11
+        and digits[0] == "1"
+        and digits[1] in "23456789"
+        and digits[4] in "23456789"
+    )
 
 
 def read_entries(path: Path) -> list[str]:
@@ -217,7 +237,8 @@ def main() -> int:
     if args.entry is None:
         parser.error(f"{args.action} requires an entry")
 
-    entry = validate_entry(args.entry)
+    # Remove matches stored text as-is so entries that no longer validate can be removed.
+    entry = validate_entry(args.entry) if args.action == "add" else args.entry.strip()
     if args.action == "add":
         entries.append(entry)
     else:

@@ -142,6 +142,167 @@ print(module.ALLOWLIST_PATH)
         self.assertTrue(helper.is_read_allowed("alice@example.com", "", policy))
         self.assertFalse(helper.is_read_allowed("alice@example.com.evil", "", policy))
 
+    def test_phone_allowlist_enforces_handle_type_and_full_e164(self) -> None:
+        policy = helper.PrivacyPolicy(
+            mode="allowlist", allowlist=("+15552345678",), blocklist=()
+        )
+        self.assertTrue(helper.is_read_allowed("+15552345678", "", policy))
+        self.assertTrue(helper.is_read_allowed("555-234-5678", "", policy))
+        self.assertTrue(helper.is_read_allowed("tel:+15552345678(smsfp)", "", policy))
+        self.assertFalse(helper.is_read_allowed("5552345678@evil.example", "", policy))
+        self.assertFalse(helper.is_read_allowed("chat5552345678", "", policy))
+        self.assertFalse(helper.is_read_allowed("+445552345678", "", policy))
+        self.assertFalse(helper.is_read_allowed("00445552345678", "", policy))
+
+        email_policy = helper.PrivacyPolicy(
+            mode="allowlist", allowlist=("5552345678@example.com",), blocklist=()
+        )
+        self.assertFalse(helper.is_read_allowed("+15552345678", "", email_policy))
+
+    def test_bare_ambiguous_allowlist_entries_do_not_authorize(self) -> None:
+        for bad_entry, handle in (
+            ("11 91234 5678", "+11912345678"),
+            ("415-155-1234", "415-155-1234"),
+            ("12345678", "12345678"),
+        ):
+            policy = helper.PrivacyPolicy(mode="allowlist", allowlist=(bad_entry,), blocklist=())
+            self.assertFalse(helper.is_read_allowed(handle, "", policy), bad_entry)
+
+    def test_short_international_and_trunk_zero_phone_matching(self) -> None:
+        policy = helper.PrivacyPolicy(
+            mode="allowlist",
+            allowlist=("+298 123456", "+44 (0)20 7946 0958", "+39 (0)6 1234 5678"),
+            blocklist=(),
+        )
+        self.assertTrue(helper.is_read_allowed("00298123456", "", policy))
+        self.assertTrue(helper.is_read_allowed("+442079460958", "", policy))
+        self.assertTrue(helper.is_read_allowed("+390612345678", "", policy))
+        self.assertFalse(helper.is_read_allowed("+39612345678", "", policy))
+
+        self.assertEqual(helper.validate_send_recipient("+298 123456"), "+298 123456")
+        with self.assertRaises(ValueError):
+            helper.validate_send_recipient("+29812")
+        with self.assertRaises(ValueError):
+            helper.validate_send_recipient("298123456")
+
+    def test_blocklist_phone_matching_fails_closed_without_cross_type_match(self) -> None:
+        policy = helper.PrivacyPolicy(
+            mode="blocklist",
+            allowlist=(),
+            blocklist=("+1 555 123 4567 (bob@work)", "+44 7700 900123"),
+        )
+        self.assertTrue(helper.is_blocked("+15551234567", "", policy))
+        self.assertTrue(helper.is_blocked("*675551234567", "", policy))
+        self.assertTrue(helper.is_blocked("07700 900123", "", policy))
+        self.assertFalse(helper.is_blocked("5551234567@example.com", "", policy))
+        self.assertFalse(helper.is_blocked("chat5551234567", "", policy))
+
+    def test_contacts_visibility_and_chat_filter_enforce_handle_types(self) -> None:
+        policy = helper.PrivacyPolicy(
+            mode="allowlist", allowlist=("+15551234567",), blocklist=()
+        )
+        contacts = {
+            "+15551234567": "US Alice",
+            "+445551234567": "UK Alice",
+            "5551234567@evil.example": "Evil Alice",
+        }
+        visible = helper.filter_contacts(contacts, policy)
+        self.assertEqual(visible, {"+15551234567": "US Alice"})
+
+        lookup = helper.action_contacts_lookup({"name": "Alice"}, None, contacts, policy)
+        self.assertEqual(
+            lookup["matches"],
+            [{"name": "US Alice", "phone": "+15551234567", "phone_last10": "5551234567"}],
+        )
+
+        self.assertTrue(helper.chat_filter_matches("+15551234567", "", "+15551234567"))
+        self.assertFalse(helper.chat_filter_matches("5551234567@evil.example", "", "+15551234567"))
+        self.assertFalse(helper.chat_filter_matches("+445551234567", "", "+15551234567"))
+        self.assertTrue(helper.chat_filter_matches("262966", "", "262966"))
+        self.assertFalse(helper.chat_filter_matches("262966@example.com", "", "262966"))
+
+    def test_short_national_contacts_and_bare_chat_filter_and_index(self) -> None:
+        sg_policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("+6581234567",), blocklist=())
+        self.assertEqual(
+            helper.filter_contacts({"81234567": "SG Bob", "99999999": "Other"}, sg_policy),
+            {"81234567": "SG Bob"},
+        )
+        bare_policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("81234567",), blocklist=())
+        self.assertEqual(helper.filter_contacts({"81234567": "SG Bob"}, bare_policy), {})
+        fr_policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("+33 6 12 34 56 78",), blocklist=())
+        self.assertEqual(
+            helper.filter_contacts({"0612345678": "FR Alice", "2125550123": "US Bob"}, fr_policy),
+            {"0612345678": "FR Alice"},
+        )
+
+        self.assertFalse(helper.chat_filter_matches("2125550123", "", "1212"))
+        self.assertTrue(helper.chat_filter_matches("+12125550123", "", "1212"))
+        self.assertTrue(helper.chat_filter_matches("2125550123", "", "212"))
+
+        self.assertFalse(helper.chat_filter_matches("6581234567", "", "081234567"))
+        self.assertFalse(helper.chat_filter_matches("61234567", "", "061234567"))
+        self.assertTrue(helper.chat_filter_matches("061234567", "", "061234567"))
+        self.assertTrue(helper.chat_filter_matches("+39061234567", "", "061234567"))
+        self.assertFalse(helper.chat_filter_matches("+3961234567", "", "061234567"))
+        self.assertTrue(helper.chat_filter_matches("+447700900123", "", "07700 900123"))
+        self.assertFalse(helper.chat_filter_matches("79123456789", "", "8 912 345 6789"))
+        self.assertTrue(helper.chat_filter_matches("+79123456789", "", "8 912 345 6789"))
+
+        contacts = helper._ContactsDict({"+447700900123": "UK Alice"})
+        self.assertEqual(helper.lookup_name("07700 900123", "", contacts), "UK Alice")
+        with mock.patch.object(helper, "_split_cc", side_effect=AssertionError("should reuse index")):
+            self.assertEqual(helper.lookup_name("07700 900123", "", contacts), "UK Alice")
+        contacts["+447700900123"] = "UK Alice Renamed"
+        self.assertEqual(helper.lookup_name("07700 900123", "", contacts), "UK Alice Renamed")
+        ambiguous = helper._ContactsDict({"+447700900123": "UK Alice", "+337700900123": "FR Bob"})
+        self.assertEqual(helper.lookup_name("07700 900123", "", ambiguous), "")
+
+        self.assertEqual(helper.lookup_name("2125551234", "", {"+442125551234": "UK Bob"}), "")
+        self.assertNotIn("0612345678", helper._contact_keys("+39612345678"))
+        self.assertEqual(helper.lookup_name("+39612345678", "", {"0612345678": "Rome"}), "")
+
+        fr_block = helper.PrivacyPolicy(mode="blocklist", allowlist=(), blocklist=("06 12 34 56 78",))
+        self.assertTrue(helper.is_blocked("612345678", "", fr_block))
+        self.assertFalse(helper.is_blocked("612345678@evil.com", "", fr_block))
+        sg_filter = helper.resolve_chat_filter("SG Bob", {"81234567": "SG Bob"})
+        self.assertEqual(sg_filter, "national:81234567")
+        self.assertTrue(helper.chat_filter_matches("81234567", "", sg_filter))
+        self.assertTrue(helper.chat_filter_matches("+6581234567", "", sg_filter))
+        self.assertFalse(helper.chat_filter_matches("+141581234567", "", sg_filter))
+        nanp11 = helper._normalize_handle("12125550123")
+        self.assertEqual(nanp11, "+12125550123")
+        uk_allow = helper.PrivacyPolicy(mode="allowlist", allowlist=("+442125550123",), blocklist=())
+        self.assertFalse(helper.is_contact_visible(nanp11, uk_allow))
+        fo_block = helper.PrivacyPolicy(mode="blocklist", allowlist=(), blocklist=("+298123456",))
+        self.assertTrue(helper.is_blocked("298123456", "", fo_block))
+        self.assertFalse(helper.is_blocked("298123456@evil.com", "", fo_block))
+        self.assertTrue(helper.chat_filter_matches("447700900123", "", "07700900123"))
+        open_policy = helper.PrivacyPolicy(mode="blocklist", allowlist=(), blocklist=())
+        with mock.patch.object(helper, "bridge_role", return_value="host"):
+            res = helper.action_contacts_lookup({"name": "UK"}, None, {"07700900123": "UK Bare"}, open_policy)
+        self.assertEqual(
+            res["matches"],
+            [{"name": "UK Bare", "phone_last10": "7700900123", "phone": "07700900123"}],
+        )
+
+    def test_configure_allowlist_validates_country_code_for_non_nanp(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "grokbot_configure_allowlist",
+            REPO_ROOT / "tools" / "configure_allowlist.py",
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.validate_entry("+298 123456"), "+298 123456")
+        self.assertEqual(mod.validate_entry("415-555-1234"), "415-555-1234")
+        with self.assertRaises(ValueError):
+            mod.validate_entry("11 91234 5678")
+        with self.assertRaises(ValueError):
+            mod.validate_entry("415-155-1234")
+        with self.assertRaises(ValueError):
+            mod.validate_entry("++442071234567")
+
     def test_group_chat_ids_must_not_match_via_phone_last10(self) -> None:
         """Group chat IDs with 10+ digits must not collide with phone numbers."""
         # Group chat ID "chat1234567890" contains 10 digits, but should NOT match

@@ -623,8 +623,8 @@ class Core5aTests(unittest.TestCase):
             fake_stat.st_uid = 0  # root
             fake_stat.st_size = original_stat.st_size
             
-            # Patch Path.lstat at the module level where _load_list calls it
-            with mock.patch('pathlib.Path.lstat', return_value=fake_stat):
+            # Patch os.fstat where _load_list checks the opened file
+            with mock.patch.object(helper.os, "fstat", return_value=fake_stat):
                 entries = helper._load_list(allowlist_path, require_uid_owner=True)
             
             # Root-owned should satisfy uid check (not be rejected)
@@ -704,6 +704,119 @@ class Core5aTests(unittest.TestCase):
                 os.environ.update(old_environ)
                 if module_name in sys.modules:
                     del sys.modules[module_name]
+
+
+class ReadPolicySymlinkTests(unittest.TestCase):
+    SECRET = "TOP-SECRET-MAIL-CONTENT-4242"
+
+    def _load(self, bridge: Path, mode: str, override: str = "runtime") -> tuple[object, str]:
+        contacts = bridge / "contacts"
+        log_path = bridge / "control" / "log.txt"
+        env = dict(os.environ, COWORK_IMESSAGE_READ_POLICY=override)
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.multiple(
+            helper, WRAPPER_MODE=mode, BRIDGE_ROOT=bridge, LOG_PATH=log_path, POLICY_ROOT=contacts,
+            READ_POLICY_PATH=contacts / "read_policy.txt", BLOCKLIST_PATH=contacts / "blocked_chats.txt",
+            ALLOWLIST_PATH=contacts / "allowed_chats.txt",
+        ):
+            policy = helper.load_privacy_policy()
+        return policy, log_path.read_text() if log_path.exists() else ""
+
+    def _bridge(self, td: str) -> Path:
+        bridge = Path(os.path.realpath(td)) / "bridge"
+        (bridge / "contacts").mkdir(parents=True)
+        (bridge / "control").mkdir()
+        for path in (bridge, bridge / "contacts", bridge / "control"):
+            path.chmod(0o700)
+        return bridge
+
+    def test_symlinked_read_policy_fails_closed_without_logging_target(self) -> None:
+        for mode in ("baked", "product"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                bridge = self._bridge(td)
+                secret = Path(td) / "secret.eml"
+                secret.write_text(f"blocklist {self.SECRET}\n")
+                secret.chmod(0o600)
+                (bridge / "contacts" / "read_policy.txt").symlink_to(secret)
+                policy, log_text = self._load(bridge, mode)
+                self.assertEqual(policy.mode, "allowlist")
+                self.assertIn("read_policy.txt rejected", log_text)
+                self.assertNotIn(self.SECRET, log_text)
+                self.assertNotIn(self.SECRET.lower(), log_text)
+
+    def test_symlinked_contacts_directory_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bridge = self._bridge(td)
+            elsewhere = Path(td) / "elsewhere"
+            elsewhere.mkdir(mode=0o700)
+            (elsewhere / "read_policy.txt").write_text("blocklist\n")
+            (elsewhere / "read_policy.txt").chmod(0o600)
+            (elsewhere / "blocked_chats.txt").write_text("+15551234567\n")
+            (bridge / "contacts").rmdir()
+            (bridge / "contacts").symlink_to(elsewhere)
+            policy, log_text = self._load(bridge, "baked")
+            self.assertEqual((policy.mode, policy.blocklist, policy.allowlist), ("allowlist", (), ()))
+            self.assertIn("read_policy.txt rejected", log_text)
+            policy, _ = self._load(bridge, "baked", override="blocklist")
+            self.assertEqual((policy.mode, policy.blocklist), ("allowlist", ()))
+
+    def test_unsafe_blocklist_fails_closed_and_is_checked_before_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bridge = self._bridge(td)
+            (bridge / "contacts").rename(bridge / "gone")
+            self.assertEqual(self._load(bridge, "baked", override="blocklist")[0].mode, "allowlist")
+            (bridge / "gone").rename(bridge / "contacts")
+            (bridge / "contacts" / "blocked_chats.txt").symlink_to(Path(td) / "elsewhere")
+            policy, _ = self._load(bridge, "baked", override="blocklist")
+            self.assertEqual((policy.mode, policy.blocklist, policy.allowlist), ("allowlist", (), ()))
+            (bridge / "contacts" / "allowed_chats.txt").write_text("+15551234567\n")
+            (bridge / "contacts" / "allowed_chats.txt").chmod(0o620)
+            with mock.patch.object(helper, "log"), mock.patch.object(helper.os, "read", side_effect=AssertionError):
+                self.assertEqual(helper._load_list(bridge / "contacts" / "allowed_chats.txt", require_uid_owner=True), ())
+
+    def test_unsafe_read_policy_fails_closed_but_keeps_blocklist(self) -> None:
+        cases = (("blocklist\n", 0o620, "allowlist"), ("blocklist" + " " * 100, 0o600, "allowlist"),
+                 (b"\xff", 0o600, "allowlist"), (self.SECRET, 0o600, "allowlist"), ("Blocklist\n", 0o600, "blocklist"))
+        for contents, file_mode, expected in cases:
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory() as td:
+                bridge = self._bridge(td)
+                policy_file = bridge / "contacts" / "read_policy.txt"
+                policy_file.write_bytes(contents if isinstance(contents, bytes) else contents.encode())
+                policy_file.chmod(file_mode)
+                (bridge / "contacts" / "blocked_chats.txt").write_text("+15551234567\n")
+                policy, log_text = self._load(bridge, "baked")
+                self.assertEqual((policy.mode, policy.blocklist), (expected, ("+15551234567",)))
+                self.assertNotIn(self.SECRET.lower(), log_text)
+
+    def test_unsafe_blocklist_fails_closed_for_send_preview_and_send(self) -> None:
+        for kind in ("symlink", "fifo"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as td:
+                bridge = self._bridge(td)
+                blocked_path = bridge / "contacts" / "blocked_chats.txt"
+                if kind == "symlink":
+                    blocked_path.symlink_to(Path(td) / "elsewhere")
+                else:
+                    os.mkfifo(blocked_path, 0o600)
+                policy, _ = self._load(bridge, "baked", override="blocklist")
+                self.assertTrue(policy.blocklist_unavailable)
+                self.assertTrue(helper.is_blocked("+14155551234", "+14155551234", policy))
+                with mock.patch.object(helper, "is_send_policy_enabled", return_value=True), \
+                        mock.patch.object(helper, "mint_send_nonce", return_value="nonce-1"), \
+                        mock.patch.object(helper, "consume_send_nonce", side_effect=AssertionError("must block before nonce")):
+                    preview = helper.action_send_preview(
+                        {"to": "+14155551234", "text": "hello"},
+                        None,
+                        {"+14155551234": "Alice"},
+                        policy,
+                    )
+                    self.assertTrue(preview["preview"]["blocked"])
+                    self.assertEqual(preview["preview"]["resolved_name"], "")
+                    with self.assertRaisesRegex(ValueError, "refusing to send"):
+                        helper.action_send(
+                            {"to": "+14155551234", "text": "hello", "send_nonce": "nonce-1"},
+                            None,
+                            {"+14155551234": "Alice"},
+                            policy,
+                        )
 
 
 if __name__ == "__main__":
