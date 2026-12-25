@@ -603,7 +603,7 @@ def load_contacts() -> dict[str, str]:
     CardDAV/iCloud sources). Loads phones, emails, and organizations. Logs
     how many handles were loaded so debugging doesn't require guessing.
     """
-    handle_to_name: dict[str, str] = {}
+    handle_to_name: dict[str, str] = _ContactsDict()
     db_files: list[str] = []
     for pattern in _ADDRESSBOOK_PATTERNS:
         db_files.extend(glob.glob(os.path.expanduser(pattern)))
@@ -691,18 +691,56 @@ def load_contacts() -> dict[str, str]:
     return handle_to_name
 
 
-_NATIONAL_INDEX_CACHE: tuple[tuple[tuple[str, str], ...], dict[tuple[str, str], set[str]]] | None = None
+class _ContactsDict(dict):
+    """dict subclass with a lazily built national-number lookup index that
+    invalidates automatically on any in-place mutation."""
+
+    __slots__ = ("_national_index",)
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._national_index: dict[tuple[str, str], set[str]] | None = None
+
+    def __setitem__(self, key: str, value: str) -> None:
+        self._national_index = None
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        self._national_index = None
+        super().__delitem__(key)
+
+    def clear(self) -> None:
+        self._national_index = None
+        super().clear()
+
+    def pop(self, *args: Any) -> Any:
+        self._national_index = None
+        return super().pop(*args)
+
+    def popitem(self) -> tuple[str, str]:
+        self._national_index = None
+        return super().popitem()
+
+    def setdefault(self, key: str, default: str = "") -> str:
+        if key not in self:
+            self._national_index = None
+        return super().setdefault(key, default)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        self._national_index = None
+        super().update(*args, **kwargs)
+
+    def __ior__(self, other: Any) -> "_ContactsDict":
+        self._national_index = None
+        return super().__ior__(other)
 
 
 def _national_contact_index(contacts: dict[str, str]) -> dict[tuple[str, str], set[str]]:
     """Build or reuse a national-number lookup index for country-coded contacts."""
-    global _NATIONAL_INDEX_CACHE
-    snapshot = tuple(contacts.items())
-    cached = _NATIONAL_INDEX_CACHE
-    if cached is not None and cached[0] == snapshot:
-        return cached[1]
+    if isinstance(contacts, _ContactsDict) and contacts._national_index is not None:
+        return contacts._national_index
     index: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for key, name in snapshot:
+    for key, name in contacts.items():
         if not key.startswith("+"):
             continue
         e164 = key[1:]
@@ -719,20 +757,19 @@ def _national_contact_index(contacts: dict[str, str]) -> dict[tuple[str, str], s
             index[("exact", national)].add(name)
         else:
             index[("stripped", national)].add(name)
-    _NATIONAL_INDEX_CACHE = (snapshot, index)
+    if isinstance(contacts, _ContactsDict):
+        contacts._national_index = index
     return index
 
 
-def _national_contact_name(
-    h: str, contacts: dict[str, str], *, allow_nanp: bool = False
-) -> str:
+def _national_contact_name(h: str, contacts: dict[str, str]) -> str:
     """Display name for a national handle ("07700 900123"): the one name among
     country-coded Contacts numbers it is the national form of.
     Display only; never used for authorization."""
     if (
         _qualified_digits(h)
         or not _PHONE_HANDLE_RE.fullmatch(_clean_phone(h))
-        or (not allow_nanp and _phone_e164(h) and not _phone_digits(h).startswith("0"))
+        or (_phone_e164(h) and not _phone_digits(h).startswith("0"))
         or len(_phone_digits(h).lstrip("0")) < _MIN_NATIONAL_DIGITS
     ):
         return ""
@@ -785,7 +822,7 @@ def lookup_name(chat_id: str, sender: str, contacts: dict[str, str]) -> str:
             if n:
                 return n
     for candidate in (chat_id, sender):
-        n = _national_contact_name(candidate or "", contacts, allow_nanp=True)
+        n = _national_contact_name(candidate or "", contacts)
         if n:
             return n
     return ""
@@ -1277,6 +1314,19 @@ def _matches_list(
                     if _qualified_digits(h) and _is_phone_handle(h)
                 ):
                     return True
+                # Bare national entries ("06 12 34 56 78") also block bare handles
+                # without the leading trunk 0 ("612345678") (fail closed).
+                for n in numbers:
+                    if _qualified_digits(n):
+                        continue
+                    national = _phone_digits(n).lstrip("0")
+                    if len(national) >= _MIN_NATIONAL_DIGITS and any(
+                        not _qualified_digits(h)
+                        and _PHONE_HANDLE_RE.fullmatch(_clean_phone(h))
+                        and _phone_digits(h).lstrip("0") == national
+                        for h in handles
+                    ):
+                        return True
         elif not exact_phone and not strict_bare and _PHONE_HANDLE_RE.fullmatch(_clean_phone(entry)):
             # Short national entries ("81234567") block their +CC handles (fail closed).
             if any(
@@ -1835,11 +1885,11 @@ def apply_blocklist(msgs: list[dict], blocklist: list[str]) -> list[dict]:
 def filter_contacts(
     contacts: dict[str, str], policy: PrivacyPolicy | list[str]
 ) -> dict[str, str]:
-    return {
-        handle: name
+    return _ContactsDict(
+        (handle, name)
         for handle, name in contacts.items()
         if is_contact_visible(handle, policy)
-    }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1883,9 +1933,15 @@ def resolve_chat_filter(q: str, contacts: dict[str, str]) -> str:
         return q  # short codes and partial numbers, never contact names
     # Treat as a contact-name query.
     ql = q.lower()
+    short_match = ""
     for key, name in contacts.items():
-        if ql in name.lower() and not _short_bare_key(key):
-            return key
+        if ql in name.lower():
+            if not _short_bare_key(key):
+                return key
+            if not short_match and len(key) >= _MIN_INTL_PHONE_DIGITS:
+                short_match = key
+    if short_match:
+        return short_match
     # No match — fall through to raw substring match, which usually fails.
     return q
 
@@ -2173,8 +2229,8 @@ def action_contacts_lookup(params, conn, contacts, privacy_policy):
                 if match is None:
                     match = seen[(full_name, number)] = {"name": full_name, "phone_last10": last10}
                     matches.append(match)
-                if handle.startswith("+"):
-                    match.setdefault("phone", handle)  # saved with a country code
+                if handle.startswith("+") or len(_phone_digits(handle)) > 10:
+                    match.setdefault("phone", handle)  # country-coded or >10-digit bare number
     return {"query": name, "match_count": len(matches), "matches": matches[:25]}
 
 
