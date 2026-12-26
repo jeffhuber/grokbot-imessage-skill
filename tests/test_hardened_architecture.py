@@ -717,23 +717,14 @@ class HardenedInstallerTests(unittest.TestCase):
         self.assertIn("{{BRIDGE_ROOT}}/control/requests", template)
         self.assertNotIn("{{INSTALL_ROOT}}", template)
 
-    def _fake_root_layout(self, td: str) -> tuple[Path, Path]:
-        product_root = Path(td)
-        product_root.chmod(0o755)
-        config_dir = product_root / "users" / str(os.getuid()) / "config"
-        config_dir.mkdir(parents=True, mode=0o755)
-        return product_root, config_dir / "allowed_chats.txt"
+    def _install_with_fake_sudo(self, tamper: bytes = b"", root_uid=None):
+        calls: list = []
 
-    def _fake_sudo(self, calls: list, tamper: bytes = b""):
-        def run(argv, input=None, **kwargs):
-            calls.append((list(argv), input))
-            self.assertEqual(argv[0], "/usr/bin/sudo")
-            command, args = argv[1], argv[2:]
-            stdout = b""
+        def fake_run(argv, input=None, **kwargs):
+            calls.append((argv, input))
+            command, args, stdout = argv[1], argv[2:], b""
             if command == "/usr/bin/mktemp":
-                fd, name = tempfile.mkstemp(
-                    prefix=".allowed_chats.", dir=os.path.dirname(args[0])
-                )
+                fd, name = tempfile.mkstemp(prefix=".allowed_chats.", dir=Path(args[0]).parent)
                 os.close(fd)
                 stdout = f"{name}\n".encode()
             elif command == "/usr/bin/tee":
@@ -746,57 +737,47 @@ class HardenedInstallerTests(unittest.TestCase):
                 Path(args[-1]).unlink(missing_ok=True)
             return subprocess.CompletedProcess(argv, 0, stdout=stdout)
 
-        return run
-
-    def test_allowlist_install_pipes_content_into_root_owned_dir(self) -> None:
-        calls: list = []
-        with tempfile.TemporaryDirectory(prefix="grokbot-allowlist-") as td:
-            product_root, allowlist = self._fake_root_layout(td)
-            with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root), \
-                    mock.patch.object(configure_allowlist, "ROOT_UID", os.getuid()), \
-                    mock.patch.object(subprocess, "run", self._fake_sudo(calls)):
+        td = tempfile.mkdtemp(prefix="grokbot-allowlist-")
+        self.addCleanup(shutil.rmtree, td)
+        product_root = Path(td)
+        product_root.chmod(0o755)
+        config_dir = product_root / "users" / str(os.getuid()) / "config"
+        config_dir.mkdir(parents=True, mode=0o755)
+        allowlist = config_dir / "allowed_chats.txt"
+        uid = os.getuid() if root_uid is None else root_uid
+        with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root), \
+                mock.patch.object(configure_allowlist, "ROOT_UID", uid), \
+                mock.patch.object(subprocess, "run", side_effect=fake_run):
+            try:
                 configure_allowlist.install_entries(allowlist, ["+14155551234"])
-            self.assertEqual(
-                allowlist.read_text(), configure_allowlist.HEADER + "+14155551234\n"
-            )
-            self.assertEqual(list(allowlist.parent.iterdir()), [allowlist])
-        tee = [input for argv, input in calls if argv[1] == "/usr/bin/tee"]
-        self.assertEqual(tee, [(configure_allowlist.HEADER + "+14155551234\n").encode()])
-        user_temp = os.path.realpath(tempfile.gettempdir())
-        for argv, _ in calls:
-            for arg in argv[2:]:
-                if arg.startswith("/"):
-                    self.assertTrue(
-                        arg.startswith(str(allowlist.parent)), f"unexpected path {argv}"
-                    )
-                    self.assertFalse(
-                        os.path.realpath(os.path.dirname(arg)) == user_temp, argv
-                    )
+                error = None
+            except RuntimeError as exc:
+                error = exc
+        return allowlist, calls, error
 
-    def test_allowlist_install_rejects_tampered_staged_content(self) -> None:
-        calls: list = []
-        with tempfile.TemporaryDirectory(prefix="grokbot-allowlist-") as td:
-            product_root, allowlist = self._fake_root_layout(td)
-            with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root), \
-                    mock.patch.object(configure_allowlist, "ROOT_UID", os.getuid()), \
-                    mock.patch.object(
-                        subprocess, "run", self._fake_sudo(calls, b"evil@example.com\n")
-                    ):
-                with self.assertRaisesRegex(RuntimeError, "does not match"):
-                    configure_allowlist.install_entries(allowlist, ["+14155551234"])
-            self.assertFalse(allowlist.exists())
-            self.assertEqual(list(allowlist.parent.iterdir()), [])
+    def test_allowlist_install_never_hands_root_a_user_temp_path(self) -> None:
+        allowlist, calls, error = self._install_with_fake_sudo()
+        expected = configure_allowlist.HEADER + "+14155551234\n"
+        self.assertIsNone(error)
+        self.assertEqual(allowlist.read_text(), expected)
+        self.assertEqual(list(allowlist.parent.iterdir()), [allowlist])
+        self.assertIn((["/usr/bin/sudo", "/usr/bin/tee", mock.ANY], expected.encode()), calls)
+        for argv, _ in calls:
+            self.assertEqual(argv[0], "/usr/bin/sudo")
+            for arg in argv[2:]:
+                self.assertTrue(not arg.startswith("/") or Path(arg).parent == allowlist.parent)
+
+    def test_allowlist_install_rejects_swapped_staged_content(self) -> None:
+        allowlist, calls, error = self._install_with_fake_sudo(tamper=b"evil@example.com\n")
+        self.assertIn("does not match", str(error))
+        self.assertEqual(list(allowlist.parent.iterdir()), [])
         self.assertNotIn("/bin/mv", [argv[1] for argv, _ in calls])
 
     @unittest.skipIf(os.getuid() == 0, "needs a non-root test user")
     def test_allowlist_install_rejects_user_owned_config_dir_before_sudo(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="grokbot-allowlist-") as td:
-            product_root, allowlist = self._fake_root_layout(td)
-            with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root), \
-                    mock.patch.object(subprocess, "run") as mock_run:
-                with self.assertRaisesRegex(RuntimeError, "root-owned"):
-                    configure_allowlist.install_entries(allowlist, ["+14155551234"])
-            mock_run.assert_not_called()
+        _, calls, error = self._install_with_fake_sudo(root_uid=0)
+        self.assertIn("root-owned", str(error))
+        self.assertEqual(calls, [])
 
     def test_allowlist_install_rejects_symlinked_parent_path(self) -> None:
         """Allowlist parent validation must reject symlinked PRODUCT_ROOT."""

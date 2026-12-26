@@ -149,59 +149,76 @@ def install_entries(path: Path, entries: list[str]) -> None:
             raise RuntimeError("allowlist parent directory mismatch")
     
     _require_root_owned_dirs(path.parent)
-    content = (
-        HEADER + "".join(f"{entry}\n" for entry in sorted(set(entries), key=str.casefold))
-    ).encode("utf-8")
-    # Root writes a root-owned temp file inside the root-owned config dir from
-    # stdin, so no step hands root a path the user can write or swap.
-    staged = _sudo("/usr/bin/mktemp", str(path.parent / ".allowed_chats.XXXXXX"))
-    staged_path = staged.stdout.decode("utf-8").strip()
-    if os.path.dirname(staged_path) != str(path.parent) or not os.path.basename(
-        staged_path
-    ).startswith(".allowed_chats."):
+    content = HEADER + "".join(f"{e}\n" for e in sorted(set(entries), key=str.casefold))
+    content_bytes = content.encode("utf-8")
+    # Root stages a root-owned file in the root-owned config dir from stdin, so
+    # no root command ever opens a path the user can write or swap.
+    staged = subprocess.run(
+        ["/usr/bin/sudo", "/usr/bin/mktemp", str(path.parent / ".allowed_chats.XXXXXX")],
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout.decode("utf-8").strip()
+    if Path(staged).parent != path.parent or not Path(staged).name.startswith(".allowed_chats."):
         raise RuntimeError("unexpected staging path from mktemp")
     installed = False
     try:
-        _sudo("/usr/bin/tee", staged_path, input=content)
-        _sudo("/usr/sbin/chown", "root:wheel", staged_path)
-        _sudo("/bin/chmod", "600", staged_path)
-        if _sudo("/bin/cat", staged_path).stdout != content:
-            raise RuntimeError("staged allowlist does not match the requested entries")
-        _sudo("/bin/mv", "-f", staged_path, str(path))
+        subprocess.run(
+            ["/usr/bin/sudo", "/usr/bin/tee", staged],
+            input=content_bytes,
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        _require_root_content(staged, content_bytes)
+        subprocess.run(["/usr/bin/sudo", "/bin/mv", "-f", staged, str(path)], check=True)
         installed = True
-        _verify_installed(path, expected_abs)
-        if _sudo("/bin/cat", str(path)).stdout != content:
-            raise RuntimeError("installed allowlist does not match the requested entries")
-        _sudo("/bin/chmod", "-N", str(path))
-        _sudo(
-            "/bin/chmod",
-            "+a",
-            f"user:{pwd.getpwuid(os.getuid()).pw_name} allow read",
-            str(path),
+
+        # Post-install verification with lstat: must not be a symlink
+        try:
+            metadata = path.lstat()
+            if not stat.S_ISREG(metadata.st_mode):
+                raise RuntimeError("installed allowlist is not a regular file")
+            if os.path.abspath(str(path)) != os.path.realpath(str(path)):
+                raise RuntimeError("installed allowlist is a symlink")
+            # Compare resolved actual path against firmlink-normalized expected path.
+            # Security maintained: expected_abs is from PRODUCT_ROOT constant + firmlink normalize.
+            post_install_canonical = os.path.realpath(str(path.resolve(strict=True)))
+            if post_install_canonical != expected_abs:
+                raise RuntimeError("allowlist was not created at expected location")
+        except OSError as e:
+            raise RuntimeError(f"allowlist verification failed: {e}")
+        _require_root_content(str(path), content_bytes)
+        subprocess.run(["/usr/bin/sudo", "/bin/chmod", "-N", str(path)], check=True)
+        subprocess.run(
+            [
+                "/usr/bin/sudo",
+                "/bin/chmod",
+                "+a",
+                f"user:{pwd.getpwuid(os.getuid()).pw_name} allow read",
+                str(path),
+            ],
+            check=True,
         )
     except BaseException:
         if installed:
-            # Fail closed: a missing allowlist denies reads.
+            # Fail closed: a missing allowlist denies every read.
             subprocess.run(["/usr/bin/sudo", "/bin/rm", "-f", str(path)], check=False)
         raise
     finally:
         if not installed:
-            subprocess.run(["/usr/bin/sudo", "/bin/rm", "-f", staged_path], check=False)
+            subprocess.run(["/usr/bin/sudo", "/bin/rm", "-f", staged], check=False)
 
 
-def _sudo(*argv: str, input: bytes | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["/usr/bin/sudo", *argv],
-        input=input,
-        stdout=subprocess.PIPE,
-        check=True,
-    )
+def _require_root_content(path: str, expected: bytes) -> None:
+    actual = subprocess.run(
+        ["/usr/bin/sudo", "/bin/cat", path], stdout=subprocess.PIPE, check=True
+    ).stdout
+    if actual != expected:
+        raise RuntimeError("allowlist content does not match the requested entries")
 
 
 def _require_root_owned_dirs(config_dir: Path) -> None:
-    """Root may only write where the user cannot rename or replace entries."""
-    current = config_dir
-    while True:
+    """Every directory from PRODUCT_ROOT down must be unwritable by the user."""
+    for current in (config_dir, *config_dir.parents):
         metadata = current.lstat()
         if (
             not stat.S_ISDIR(metadata.st_mode)
@@ -211,20 +228,7 @@ def _require_root_owned_dirs(config_dir: Path) -> None:
             raise RuntimeError(f"{current} must be a root-owned, non-writable directory")
         if current == PRODUCT_ROOT:
             return
-        if current == current.parent:
-            raise RuntimeError("allowlist directory is outside the product root")
-        current = current.parent
-
-
-def _verify_installed(path: Path, expected_abs: str) -> None:
-    try:
-        metadata = path.lstat()
-        if not stat.S_ISREG(metadata.st_mode):
-            raise RuntimeError("installed allowlist is not a regular file")
-        if os.path.realpath(str(path)) != expected_abs:
-            raise RuntimeError("allowlist was not created at expected location")
-    except OSError as exc:
-        raise RuntimeError(f"allowlist verification failed: {exc}")
+    raise RuntimeError("allowlist directory is outside the product root")
 
 
 def main() -> int:

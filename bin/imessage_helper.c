@@ -217,52 +217,38 @@ static int validate_ownership(const char *path, const char *label,
     return 0;
 }
 
-/*
- * Python re-opens helper.py, send_gate.py and its stdlib by path after the
- * seal check, so nothing under the bundle may be changeable by the user.
- */
+/* Python re-opens its sources by path after the seal check, so every bundle
+ * entry must be root-owned and not group/world writable. */
 static int validate_bundle_tree(const char *bundle_path) {
     char *roots[] = {(char *)bundle_path, NULL};
     FTS *fts = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
-    if (!fts) {
-        fprintf(stderr, "%s: cannot walk bundle %s (%s)\n", HELPER_DISPLAY_NAME,
-                bundle_path, strerror(errno));
-        return 9;
-    }
-    int ret = 0;
-    FTSENT *ent;
-    while (ret == 0) {
-        errno = 0;
-        ent = fts_read(fts);
-        if (!ent) {
-            if (errno != 0) {
-                fprintf(stderr, "%s: cannot walk bundle %s (%s)\n",
-                        HELPER_DISPLAY_NAME, bundle_path, strerror(errno));
-                ret = 9;
-            }
-            break;
-        }
-        if (ent->fts_info == FTS_DP) {
-            continue;
-        }
+    FTSENT *ent = NULL;
+    int ret = fts ? 0 : 9;
+    while (ret == 0 && (errno = 0, ent = fts_read(fts)) != NULL) {
+        const struct stat *st = ent->fts_statp;
         if (ent->fts_info == FTS_DNR || ent->fts_info == FTS_ERR ||
             ent->fts_info == FTS_NS) {
-            fprintf(stderr, "%s: cannot inspect %s (%s)\n", HELPER_DISPLAY_NAME,
-                    ent->fts_path, strerror(ent->fts_errno));
+            errno = ent->fts_errno;
             ret = 9;
-        } else if (ent->fts_statp->st_uid != 0) {
-            fprintf(stderr, "%s: bundle entry %s has uid %u, expected root; refusing\n",
-                    HELPER_DISPLAY_NAME, ent->fts_path,
-                    (unsigned int)ent->fts_statp->st_uid);
+        } else if (ent->fts_info != FTS_DP && st->st_uid != 0) {
             ret = 4;
-        } else if (!S_ISLNK(ent->fts_statp->st_mode) &&
-                   (ent->fts_statp->st_mode & (S_IWGRP | S_IWOTH))) {
-            fprintf(stderr, "%s: bundle entry %s is group/world writable; refusing\n",
-                    HELPER_DISPLAY_NAME, ent->fts_path);
+        } else if (ent->fts_info != FTS_DP && !S_ISLNK(st->st_mode) &&
+                   (st->st_mode & (S_IWGRP | S_IWOTH))) {
             ret = 5;
         }
     }
-    fts_close(fts);
+    if (ret == 0 && errno != 0) {
+        ret = 9;
+    }
+    if (ret != 0) {
+        fprintf(stderr, "%s: bundle entry %s is %s; refusing\n", HELPER_DISPLAY_NAME,
+                ent ? ent->fts_path : bundle_path,
+                ret == 4 ? "not root-owned" :
+                ret == 5 ? "group/world writable" : "unreadable");
+    }
+    if (fts) {
+        fts_close(fts);
+    }
     return ret;
 }
 
