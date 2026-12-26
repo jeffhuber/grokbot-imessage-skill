@@ -225,19 +225,23 @@ def _has_acl_allow(path: Path) -> bool:
 
 
 def _require_root_owned_dirs(config_dir: Path) -> None:
-    """Every directory from PRODUCT_ROOT down must be unwritable by the user."""
-    for current in (config_dir, *config_dir.parents):
+    """Every directory from the config dir up to / must be unwritable by the user;
+    above PRODUCT_ROOT, sticky directories are allowed."""
+    chain = (config_dir, *config_dir.parents)
+    if PRODUCT_ROOT not in chain:
+        raise RuntimeError("allowlist directory is outside the product root")
+    above_product_root = False
+    for current in chain:
         metadata = current.lstat()
+        writable = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
         if (
             not stat.S_ISDIR(metadata.st_mode)
-            or metadata.st_uid != ROOT_UID
-            or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or metadata.st_uid not in ((ROOT_UID, 0) if above_product_root else (ROOT_UID,))
+            or (writable and not (above_product_root and metadata.st_mode & stat.S_ISVTX))
             or _has_acl_allow(current)
         ):
             raise RuntimeError(f"{current} must be a root-owned, non-writable directory")
-        if current == PRODUCT_ROOT:
-            return
-    raise RuntimeError("allowlist directory is outside the product root")
+        above_product_root = above_product_root or current == PRODUCT_ROOT
 
 
 def main() -> int:

@@ -742,10 +742,12 @@ class HardenedInstallerTests(unittest.TestCase):
 
         td = tempfile.mkdtemp(prefix="grokbot-allowlist-")
         self.addCleanup(shutil.rmtree, td)
-        product_root = Path(td)
-        product_root.chmod(0o755)
+        product_root = Path(td).resolve()
         config_dir = product_root / "users" / str(os.getuid()) / "config"
-        config_dir.mkdir(parents=True, mode=0o755)
+        config_dir.mkdir(parents=True)
+        for directory in (product_root, *config_dir.relative_to(product_root).parents):
+            (product_root / directory).chmod(0o755)
+        config_dir.chmod(0o755)
         allowlist = config_dir / "allowed_chats.txt"
         uid = os.getuid() if root_uid is None else root_uid
         with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root), \
@@ -779,8 +781,8 @@ class HardenedInstallerTests(unittest.TestCase):
 
     @unittest.skipIf(os.getuid() == 0, "needs a non-root test user")
     def test_allowlist_install_rejects_user_owned_config_dir_before_sudo(self) -> None:
-        _, calls, error = self._install_with_fake_sudo(root_uid=0)
-        self.assertIn("root-owned", str(error))
+        allowlist, calls, error = self._install_with_fake_sudo(root_uid=0)
+        self.assertIn(f"{allowlist.parent} must be a root-owned", str(error))
         self.assertEqual(calls, [])
 
     def test_allowlist_install_rejects_symlinked_parent_path(self) -> None:
