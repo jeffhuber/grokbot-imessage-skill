@@ -31,6 +31,7 @@
 #ifdef IMESSAGE_PRODUCT_BUILD
 #include <fts.h>
 #ifdef __APPLE__
+#include <sys/acl.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/dyld.h>
 #include <Security/Security.h>
@@ -217,7 +218,30 @@ static int validate_ownership(const char *path, const char *label,
     return 0;
 }
 
-/* Each ancestor must be root-owned and not writable by the user (sticky dirs
+/* Fail closed on any ACL allow entry: an allow can grant write, delete or
+ * chmod rights that POSIX mode bits do not show. */
+static bool has_acl_allow(const char *path) {
+#ifdef __APPLE__
+    acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
+    if (!acl) {
+        return errno != ENOENT && errno != ENOTSUP;
+    }
+    acl_entry_t entry;
+    acl_tag_t tag;
+    bool allow = false;
+    for (int id = ACL_FIRST_ENTRY; !allow && acl_get_entry(acl, id, &entry) == 0;
+         id = ACL_NEXT_ENTRY) {
+        allow = acl_get_tag_type(entry, &tag) != 0 || tag == ACL_EXTENDED_ALLOW;
+    }
+    acl_free(acl);
+    return allow;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+/* Each ancestor must be root-owned and not group/world writable (sticky dirs
  * excepted), so the validated bundle cannot be renamed away and replaced. */
 static int validate_bundle_ancestors(const char *bundle_path) {
     char dir[PATH_MAX];
@@ -227,7 +251,8 @@ static int validate_bundle_ancestors(const char *bundle_path) {
         slash[slash == dir ? 1 : 0] = '\0';
         struct stat st;
         if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
-            (!(st.st_mode & S_ISVTX) && getuid() != 0 && access(dir, W_OK) == 0)) {
+            (!(st.st_mode & S_ISVTX) && (st.st_mode & (S_IWGRP | S_IWOTH))) ||
+            has_acl_allow(dir)) {
             fprintf(stderr, "%s: bundle parent %s is not a root-only directory; refusing\n",
                     HELPER_DISPLAY_NAME, dir);
             return 5;
@@ -254,8 +279,8 @@ static int validate_bundle_tree(const char *bundle_path) {
             ret = 4;
         } else if (ent->fts_info != FTS_DP && !S_ISLNK(st->st_mode) &&
                    ((st->st_mode & (S_IWGRP | S_IWOTH)) ||
-                    (getuid() != 0 && access(ent->fts_accpath, W_OK) == 0))) {
-            ret = 5; /* access() also catches ACL grants */
+                    has_acl_allow(ent->fts_accpath))) {
+            ret = 5;
         }
     }
     if (ret == 0 && errno != 0) {

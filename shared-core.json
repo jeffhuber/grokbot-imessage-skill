@@ -29,7 +29,7 @@
     {
       "logical_name": "imessage_helper.c",
       "path": "bin/imessage_helper.c",
-      "sha256": "4a1800e4166aa6861a2c4c97841773b92a2c00f7af1183d424acf4c8945cf836"
+      "sha256": "933d7221ddf5fe0b71e1b46fbff95d3ff9575ae9fea968c8cf993f080e6ce7f6"
     },
     {
       "logical_name": "confirm_imessage_send.m",

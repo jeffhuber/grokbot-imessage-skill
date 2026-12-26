@@ -197,12 +197,9 @@ def install_entries(path: Path, entries: list[str]) -> None:
                 raise RuntimeError("allowlist was not created at expected location")
         except OSError as e:
             raise RuntimeError(f"allowlist verification failed: {e}")
+        # The staged bytes were verified where only root can write; a mismatch
+        # here means a concurrent root writer, so report it rather than delete.
         _require_root_content(str(path), content_bytes)
-    except BaseException:
-        if installed:
-            # Fail closed: a missing allowlist denies every read.
-            subprocess.run(["/usr/bin/sudo", "/bin/rm", "-f", str(path)], check=False)
-        raise
     finally:
         if not installed:
             subprocess.run(["/usr/bin/sudo", "/bin/rm", "-f", staged], check=False)
