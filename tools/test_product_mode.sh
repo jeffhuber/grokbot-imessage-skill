@@ -339,6 +339,7 @@ expect_exit() {
   echo "✓ $message rejected with exit $expected"
 }
 expect_exit 4 "User-owned bundle"
+chmod -R go+rX "$BUNDLE_PATH"  # stay readable under a restrictive umask
 sudo chown -R root:wheel "$BUNDLE_PATH"
 sudo chown "$(id -u)" "$BUNDLE_PATH/Contents/Frameworks/Python.framework/Versions/A/Resources/Info.plist"
 expect_exit 5 "Bundle in a user-writable directory"

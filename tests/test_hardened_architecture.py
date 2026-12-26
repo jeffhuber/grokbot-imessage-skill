@@ -597,6 +597,7 @@ class WrapperValidationTests(unittest.TestCase):
             )
             self.assertEqual(signed.returncode, 0, signed.stderr)
 
+            subprocess.run(["chmod", "-R", "go+rX", str(root)], check=True)
             subprocess.run(["sudo", "-n", "chown", "-R", "0:0", str(root)], check=True)
             subprocess.run(["sudo", "-n", "chmod", "755", str(root)], check=True)
             try:
