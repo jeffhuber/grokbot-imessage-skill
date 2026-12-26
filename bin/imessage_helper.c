@@ -290,7 +290,7 @@ static int validate_bundle_tree(const char *bundle_path) {
         fprintf(stderr, "%s: bundle entry %s is %s; refusing\n", HELPER_DISPLAY_NAME,
                 ent ? ent->fts_path : bundle_path,
                 ret == 4 ? "not root-owned" :
-                ret == 5 ? "group/world writable" : "unreadable");
+                ret == 5 ? "group/world writable or has an ACL allow entry" : "unreadable");
     }
     if (fts) {
         fts_close(fts);

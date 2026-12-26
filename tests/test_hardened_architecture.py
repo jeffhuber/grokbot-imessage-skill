@@ -750,7 +750,7 @@ class HardenedInstallerTests(unittest.TestCase):
         uid = os.getuid() if root_uid is None else root_uid
         with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root), \
                 mock.patch.object(configure_allowlist, "ROOT_UID", uid), \
-                mock.patch.object(configure_allowlist.os, "access", return_value=False), \
+                mock.patch.object(configure_allowlist, "_has_acl_allow", return_value=False), \
                 mock.patch.object(subprocess, "run", side_effect=fake_run):
             try:
                 configure_allowlist.install_entries(allowlist, ["+14155551234"])

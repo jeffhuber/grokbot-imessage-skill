@@ -9,6 +9,7 @@ import pwd
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -213,6 +214,16 @@ def _require_root_content(path: str, expected: bytes) -> None:
         raise RuntimeError("allowlist content does not match the requested entries")
 
 
+def _has_acl_allow(path: Path) -> bool:
+    """Fail closed on any macOS ACL allow entry; mode bits do not show ACL grants."""
+    if sys.platform != "darwin":
+        return False
+    listing = subprocess.run(
+        ["/bin/ls", "-lde", str(path)], stdout=subprocess.PIPE, check=True, text=True
+    ).stdout
+    return any(" allow " in line for line in listing.splitlines()[1:])
+
+
 def _require_root_owned_dirs(config_dir: Path) -> None:
     """Every directory from PRODUCT_ROOT down must be unwritable by the user."""
     for current in (config_dir, *config_dir.parents):
@@ -221,7 +232,7 @@ def _require_root_owned_dirs(config_dir: Path) -> None:
             not stat.S_ISDIR(metadata.st_mode)
             or metadata.st_uid != ROOT_UID
             or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-            or (os.getuid() != 0 and os.access(current, os.W_OK))  # ACL grants
+            or _has_acl_allow(current)
         ):
             raise RuntimeError(f"{current} must be a root-owned, non-writable directory")
         if current == PRODUCT_ROOT:
