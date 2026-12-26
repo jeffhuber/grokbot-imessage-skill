@@ -217,6 +217,26 @@ static int validate_ownership(const char *path, const char *label,
     return 0;
 }
 
+/* Each ancestor must be root-owned and not writable by the user (sticky dirs
+ * excepted), so the validated bundle cannot be renamed away and replaced. */
+static int validate_bundle_ancestors(const char *bundle_path) {
+    char dir[PATH_MAX];
+    strncpy(dir, bundle_path, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = '\0';
+    for (char *slash = strrchr(dir, '/'); slash; slash = strrchr(dir, '/')) {
+        slash[slash == dir ? 1 : 0] = '\0';
+        struct stat st;
+        if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+            (!(st.st_mode & S_ISVTX) && getuid() != 0 && access(dir, W_OK) == 0)) {
+            fprintf(stderr, "%s: bundle parent %s is not a root-only directory; refusing\n",
+                    HELPER_DISPLAY_NAME, dir);
+            return 5;
+        }
+        if (slash == dir) break;
+    }
+    return 0;
+}
+
 /* Python re-opens its sources by path after the seal check, so every bundle
  * entry must be root-owned and not group/world writable. */
 static int validate_bundle_tree(const char *bundle_path) {
@@ -233,8 +253,9 @@ static int validate_bundle_tree(const char *bundle_path) {
         } else if (ent->fts_info != FTS_DP && st->st_uid != 0) {
             ret = 4;
         } else if (ent->fts_info != FTS_DP && !S_ISLNK(st->st_mode) &&
-                   (st->st_mode & (S_IWGRP | S_IWOTH))) {
-            ret = 5;
+                   ((st->st_mode & (S_IWGRP | S_IWOTH)) ||
+                    (getuid() != 0 && access(ent->fts_accpath, W_OK) == 0))) {
+            ret = 5; /* access() also catches ACL grants */
         }
     }
     if (ret == 0 && errno != 0) {
@@ -613,6 +634,8 @@ int main(int argc, char **argv) {
                 HELPER_DISPLAY_NAME, (unsigned int)bundle_st.st_uid);
         return 4;
     }
+    ret = validate_bundle_ancestors(bundle_path);
+    if (ret != 0) return ret;
     ret = validate_bundle_tree(bundle_path);
     if (ret != 0) return ret;
 

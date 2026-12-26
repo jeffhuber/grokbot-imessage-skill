@@ -492,7 +492,8 @@ class WrapperValidationTests(unittest.TestCase):
         "passwordless sudo is required to build a root-owned bundle",
     )
     def test_product_validate_only_escapes_json_paths(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="grokbot-json-path-test-") as td:
+        # Bundle ancestors must be root-only or sticky, so avoid the per-user $TMPDIR.
+        with tempfile.TemporaryDirectory(prefix="grokbot-json-path-test-", dir="/private/tmp") as td:
             root = Path(td)
             bundle = root / 'Test "Bridge\\App.app'
             macos = bundle / "Contents" / "MacOS"
@@ -596,7 +597,8 @@ class WrapperValidationTests(unittest.TestCase):
             )
             self.assertEqual(signed.returncode, 0, signed.stderr)
 
-            subprocess.run(["sudo", "-n", "chown", "-R", "0:0", str(bundle)], check=True)
+            subprocess.run(["sudo", "-n", "chown", "-R", "0:0", str(root)], check=True)
+            subprocess.run(["sudo", "-n", "chmod", "755", str(root)], check=True)
             try:
                 result = subprocess.run(
                     [str(wrapper), "--product", "openai", "--validate-only"],
@@ -606,6 +608,7 @@ class WrapperValidationTests(unittest.TestCase):
                 )
             finally:
                 subprocess.run(["sudo", "-n", "rm", "-rf", str(bundle)], check=True)
+                subprocess.run(["sudo", "-n", "chown", str(os.getuid()), str(root)], check=True)
 
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
@@ -747,6 +750,7 @@ class HardenedInstallerTests(unittest.TestCase):
         uid = os.getuid() if root_uid is None else root_uid
         with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root), \
                 mock.patch.object(configure_allowlist, "ROOT_UID", uid), \
+                mock.patch.object(configure_allowlist.os, "access", return_value=False), \
                 mock.patch.object(subprocess, "run", side_effect=fake_run):
             try:
                 configure_allowlist.install_entries(allowlist, ["+14155551234"])

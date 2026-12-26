@@ -169,6 +169,17 @@ def install_entries(path: Path, entries: list[str]) -> None:
             check=True,
         )
         _require_root_content(staged, content_bytes)
+        subprocess.run(["/usr/bin/sudo", "/bin/chmod", "-N", staged], check=True)
+        subprocess.run(
+            [
+                "/usr/bin/sudo",
+                "/bin/chmod",
+                "+a",
+                f"user:{pwd.getpwuid(os.getuid()).pw_name} allow read",
+                staged,
+            ],
+            check=True,
+        )
         subprocess.run(["/usr/bin/sudo", "/bin/mv", "-f", staged, str(path)], check=True)
         installed = True
 
@@ -187,17 +198,6 @@ def install_entries(path: Path, entries: list[str]) -> None:
         except OSError as e:
             raise RuntimeError(f"allowlist verification failed: {e}")
         _require_root_content(str(path), content_bytes)
-        subprocess.run(["/usr/bin/sudo", "/bin/chmod", "-N", str(path)], check=True)
-        subprocess.run(
-            [
-                "/usr/bin/sudo",
-                "/bin/chmod",
-                "+a",
-                f"user:{pwd.getpwuid(os.getuid()).pw_name} allow read",
-                str(path),
-            ],
-            check=True,
-        )
     except BaseException:
         if installed:
             # Fail closed: a missing allowlist denies every read.
@@ -224,6 +224,7 @@ def _require_root_owned_dirs(config_dir: Path) -> None:
             not stat.S_ISDIR(metadata.st_mode)
             or metadata.st_uid != ROOT_UID
             or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or (os.getuid() != 0 and os.access(current, os.W_OK))  # ACL grants
         ):
             raise RuntimeError(f"{current} must be a root-owned, non-writable directory")
         if current == PRODUCT_ROOT:

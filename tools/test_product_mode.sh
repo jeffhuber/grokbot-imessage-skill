@@ -22,7 +22,7 @@ cleanup() {
     sudo -n rm -rf "$TEMP_DIR" 2>/dev/null || rm -rf "$TEMP_DIR"
   fi
   if [ -n "$TEST_HELPER" ] && [ -f "$TEST_HELPER" ]; then
-    rm -f "$TEST_HELPER"
+    rm -f "$TEST_HELPER" "$TEST_HELPER.python"
   fi
   if [ -n "$BAKED_HELPER" ] && [ -f "$BAKED_HELPER" ]; then
     rm -f "$BAKED_HELPER"
@@ -248,7 +248,8 @@ fi
 
 # Test 13: Create fake bundle structure and test distinct roots
 echo "Test 13: Distinct roots for four product IDs"
-TEMP_DIR=$(mktemp -d)
+# Bundle ancestors must be root-only or sticky, so avoid the per-user $TMPDIR.
+TEMP_DIR=$(mktemp -d /private/tmp/imessage-product.XXXXXX)
 
 # Create fake bundle structure
 BUNDLE_PATH="$TEMP_DIR/TestApp.app"
@@ -340,6 +341,9 @@ expect_exit() {
 expect_exit 4 "User-owned bundle"
 sudo chown -R root:wheel "$BUNDLE_PATH"
 sudo chown "$(id -u)" "$BUNDLE_PATH/Contents/Frameworks/Python.framework/Versions/A/Resources/Info.plist"
+expect_exit 5 "Bundle in a user-writable directory"
+sudo chown root:wheel "$TEMP_DIR"
+sudo chmod 755 "$TEMP_DIR"
 expect_exit 4 "User-owned nested bundle file"
 sudo chown root "$BUNDLE_PATH/Contents/Frameworks/Python.framework/Versions/A/Resources/Info.plist"
 sudo chmod g+w "$BUNDLE_PATH/Contents/Resources/core"
@@ -498,8 +502,8 @@ echo "✓ Tampered Python interpreter rejected with exit 10"
 echo
 
 # Restore Python and the bundle, then tamper with imessage-confirm.
-clang -Wall -Wextra -Werror -O2 -o "$TEMP_DIR/python" "$TEMP_DIR/python.c"
-sudo install -o root -g wheel -m 755 "$TEMP_DIR/python" "$BUNDLE_PATH/Contents/Frameworks/Python.framework/Versions/A/Python"
+clang -Wall -Wextra -Werror -O2 -o "$TEST_HELPER.python" "$TEMP_DIR/python.c"
+sudo install -o root -g wheel -m 755 "$TEST_HELPER.python" "$BUNDLE_PATH/Contents/Frameworks/Python.framework/Versions/A/Python"
 sudo codesign --force --sign - --identifier org.python.python \
   "$BUNDLE_PATH/Contents/Frameworks/Python.framework" >/dev/null
 sudo codesign --force --sign - --identifier com.test.bridgepro "$BUNDLE_PATH" >/dev/null
