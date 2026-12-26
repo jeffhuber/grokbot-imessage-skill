@@ -7,14 +7,14 @@ import argparse
 import os
 import pwd
 import re
-import shutil
 import stat
 import subprocess
-import tempfile
+import sys
 from pathlib import Path
 
 
 PRODUCT_ROOT = Path("/Library/Application Support/GrokBotIMessage")
+ROOT_UID = 0
 HEADER = "# Root-owned read allowlist. Managed by configure_allowlist.py.\n"
 PHONE_RE = re.compile(r"^[ (]*(?:\+[ (]*)?[0-9][0-9().\- ]*$")
 EMAIL_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
@@ -149,45 +149,44 @@ def install_entries(path: Path, entries: list[str]) -> None:
         if parent_canonical != expected_parent_abs:
             raise RuntimeError("allowlist parent directory mismatch")
     
-    # Create temp file in a user-owned private directory to avoid replacement race.
-    # In hardened installs, the allowlist parent is root-owned, so we create a
-    # secure staging directory under /tmp with mode 0o700.
-    temp_dir_path = tempfile.mkdtemp(prefix="grokbot-allowlist-", suffix=".tmp")
-    temp_dir = Path(temp_dir_path)
-    
+    _require_root_owned_dirs(path.parent)
+    # mv would drop the staged file inside a directory instead of replacing it.
+    if os.path.lexists(path) and not stat.S_ISREG(path.lstat().st_mode):
+        raise RuntimeError("allowlist path must be a regular file")
+    content = HEADER + "".join(f"{e}\n" for e in sorted(set(entries), key=str.casefold))
+    content_bytes = content.encode("utf-8")
+    # Root stages a root-owned file in the root-owned config dir from stdin, so
+    # no root command ever opens a path the user can write or swap.
+    staged = subprocess.run(
+        ["/usr/bin/sudo", "/usr/bin/mktemp", str(path.parent / ".allowed_chats.XXXXXX")],
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout.decode("utf-8").strip()
+    if Path(staged).parent != path.parent or not Path(staged).name.startswith(".allowed_chats."):
+        raise RuntimeError("unexpected staging path from mktemp")
+    installed = False
     try:
-        fd = os.open(temp_dir, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            metadata = os.fstat(fd)
-            if metadata.st_uid != os.getuid():
-                raise RuntimeError("staging directory must be owned by current user")
-            if stat.S_IMODE(metadata.st_mode) & 0o077:
-                raise RuntimeError("staging directory must not have group/world permissions")
-        finally:
-            os.close(fd)
-        
-        # Write to a tempfile in the private staging directory
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=temp_dir) as handle:
-            handle.write(HEADER)
-            for entry in sorted(set(entries), key=str.casefold):
-                handle.write(f"{entry}\n")
-            temporary = Path(handle.name)
+        subprocess.run(
+            ["/usr/bin/sudo", "/usr/bin/tee", staged],
+            input=content_bytes,
+            stdout=subprocess.DEVNULL,
+            check=True,
+        )
+        _require_root_content(staged, content_bytes)
+        subprocess.run(["/usr/bin/sudo", "/bin/chmod", "-N", staged], check=True)
         subprocess.run(
             [
                 "/usr/bin/sudo",
-                "/usr/bin/install",
-                "-o",
-                "root",
-                "-g",
-                "wheel",
-                "-m",
-                "600",
-                str(temporary),
-                str(path),
+                "/bin/chmod",
+                "+a",
+                f"user:{pwd.getpwuid(os.getuid()).pw_name} allow read",
+                staged,
             ],
             check=True,
         )
-        
+        subprocess.run(["/usr/bin/sudo", "/bin/mv", "-f", staged, str(path)], check=True)
+        installed = True
+
         # Post-install verification with lstat: must not be a symlink
         try:
             metadata = path.lstat()
@@ -202,23 +201,50 @@ def install_entries(path: Path, entries: list[str]) -> None:
                 raise RuntimeError("allowlist was not created at expected location")
         except OSError as e:
             raise RuntimeError(f"allowlist verification failed: {e}")
-        
-        subprocess.run(["/usr/bin/sudo", "/bin/chmod", "-N", str(path)], check=True)
-        subprocess.run(
-            [
-                "/usr/bin/sudo",
-                "/bin/chmod",
-                "+a",
-                f"user:{pwd.getpwuid(os.getuid()).pw_name} allow read",
-                str(path),
-            ],
-            check=True,
-        )
+        # The staged bytes were verified where only root can write; a mismatch
+        # here means a concurrent root writer, so report it rather than delete.
+        _require_root_content(str(path), content_bytes)
     finally:
-        try:
-            shutil.rmtree(temp_dir)
-        except OSError:
-            pass
+        if not installed:
+            subprocess.run(["/usr/bin/sudo", "/bin/rm", "-f", staged], check=False)
+
+
+def _require_root_content(path: str, expected: bytes) -> None:
+    actual = subprocess.run(
+        ["/usr/bin/sudo", "/bin/cat", path], stdout=subprocess.PIPE, check=True
+    ).stdout
+    if actual != expected:
+        raise RuntimeError("allowlist content does not match the requested entries")
+
+
+def _has_acl_allow(path: Path) -> bool:
+    """Fail closed on any macOS ACL allow entry; mode bits do not show ACL grants."""
+    if sys.platform != "darwin":
+        return False
+    listing = subprocess.run(
+        ["/bin/ls", "-lde", str(path)], stdout=subprocess.PIPE, check=True, text=True
+    ).stdout
+    return any(" allow " in line for line in listing.splitlines()[1:])
+
+
+def _require_root_owned_dirs(config_dir: Path) -> None:
+    """Every directory from the config dir up to / must be unwritable by the user;
+    above PRODUCT_ROOT, sticky directories are allowed."""
+    chain = (config_dir, *config_dir.parents)
+    if PRODUCT_ROOT not in chain:
+        raise RuntimeError("allowlist directory is outside the product root")
+    above_product_root = False
+    for current in chain:
+        metadata = current.lstat()
+        writable = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid not in ((ROOT_UID, 0) if above_product_root else (ROOT_UID,))
+            or (writable and not (above_product_root and metadata.st_mode & stat.S_ISVTX))
+            or _has_acl_allow(current)
+        ):
+            raise RuntimeError(f"{current} must be a root-owned, non-writable directory")
+        above_product_root = above_product_root or current == PRODUCT_ROOT
 
 
 def main() -> int:

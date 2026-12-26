@@ -6,6 +6,11 @@ version reported by the `status` action.
 
 ## Unreleased
 
+- Security: product-mode wrappers now require the app bundle, everything in it,
+  and every parent directory to be root-owned, not group/world writable and free
+  of ACL allow entries, so a bundle in `/Applications` (group `admin`) is refused.
+  `configure_allowlist.py` streams the allowlist to root over stdin, stages it
+  in the root-owned config dir, and byte-verifies it before and after install.
 - Security: read allowlists decide on the chat, so an allowlisted sender no longer
   opens unlisted group chats; review labels and send results show only allowed
   contact names; send dialogs name a contact only on an exact E.164/email match;

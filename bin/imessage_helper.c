@@ -29,7 +29,9 @@
 #include <unistd.h>
 
 #ifdef IMESSAGE_PRODUCT_BUILD
+#include <fts.h>
 #ifdef __APPLE__
+#include <sys/acl.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/dyld.h>
 #include <Security/Security.h>
@@ -175,9 +177,8 @@ static void print_usage(const char *display_name) {
      * 8 = CLI/allowlist usage error, 9 = bundle/home discovery failure,
      * 10 = code signature / seal validation failure.
  */
-static int validate_ownership(const char *path, const char *label, uid_t current_uid,
-                               uid_t bundle_owner, bool reject_symlink,
-                               bool require_executable) {
+static int validate_ownership(const char *path, const char *label,
+                               bool reject_symlink, bool require_executable) {
     struct stat st;
     if (lstat(path, &st) != 0) {
         fprintf(stderr, "%s: %s missing at %s (%s)\n", HELPER_DISPLAY_NAME,
@@ -199,12 +200,9 @@ static int validate_ownership(const char *path, const char *label, uid_t current
                 HELPER_DISPLAY_NAME, label, path);
         return 5;
     }
-    (void)current_uid;
-    if (st.st_uid != bundle_owner && st.st_uid != 0) {
-        fprintf(stderr,
-                "%s: %s %s has uid %u, expected 0 or bundle owner %u; refusing\n",
-                HELPER_DISPLAY_NAME, label, path, (unsigned int)st.st_uid,
-                (unsigned int)bundle_owner);
+    if (st.st_uid != 0) {
+        fprintf(stderr, "%s: %s %s has uid %u, expected root; refusing\n",
+                HELPER_DISPLAY_NAME, label, path, (unsigned int)st.st_uid);
         return 4;
     }
     if (require_executable && !(st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))) {
@@ -218,6 +216,86 @@ static int validate_ownership(const char *path, const char *label, uid_t current
         return 6;
     }
     return 0;
+}
+
+/* Fail closed on any ACL allow entry: an allow can grant write, delete or
+ * chmod rights that POSIX mode bits do not show. */
+static bool has_acl_allow(const char *path) {
+#ifdef __APPLE__
+    acl_t acl = acl_get_link_np(path, ACL_TYPE_EXTENDED);
+    if (!acl) {
+        return errno != ENOENT && errno != ENOTSUP;
+    }
+    acl_entry_t entry;
+    acl_tag_t tag;
+    bool allow = false;
+    for (int id = ACL_FIRST_ENTRY; !allow && acl_get_entry(acl, id, &entry) == 0;
+         id = ACL_NEXT_ENTRY) {
+        allow = acl_get_tag_type(entry, &tag) != 0 || tag == ACL_EXTENDED_ALLOW;
+    }
+    acl_free(acl);
+    return allow;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+/* Each ancestor must be root-owned and not group/world writable (sticky dirs
+ * excepted), so the validated bundle cannot be renamed away and replaced. */
+static int validate_bundle_ancestors(const char *bundle_path) {
+    char dir[PATH_MAX];
+    strncpy(dir, bundle_path, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = '\0';
+    for (char *slash = strrchr(dir, '/'); slash; slash = strrchr(dir, '/')) {
+        slash[slash == dir ? 1 : 0] = '\0';
+        struct stat st;
+        if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0 ||
+            (!(st.st_mode & S_ISVTX) && (st.st_mode & (S_IWGRP | S_IWOTH))) ||
+            has_acl_allow(dir)) {
+            fprintf(stderr, "%s: bundle parent %s is not a root-only directory; refusing\n",
+                    HELPER_DISPLAY_NAME, dir);
+            return 5;
+        }
+        if (slash == dir) break;
+    }
+    return 0;
+}
+
+/* Python re-opens its sources by path after the seal check, so every bundle
+ * entry must be root-owned and not group/world writable. */
+static int validate_bundle_tree(const char *bundle_path) {
+    char *roots[] = {(char *)bundle_path, NULL};
+    FTS *fts = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    FTSENT *ent = NULL;
+    int ret = fts ? 0 : 9;
+    while (ret == 0 && (errno = 0, ent = fts_read(fts)) != NULL) {
+        const struct stat *st = ent->fts_statp;
+        if (ent->fts_info == FTS_DNR || ent->fts_info == FTS_ERR ||
+            ent->fts_info == FTS_NS) {
+            errno = ent->fts_errno;
+            ret = 9;
+        } else if (ent->fts_info != FTS_DP && st->st_uid != 0) {
+            ret = 4;
+        } else if (ent->fts_info != FTS_DP && !S_ISLNK(st->st_mode) &&
+                   ((st->st_mode & (S_IWGRP | S_IWOTH)) ||
+                    has_acl_allow(ent->fts_accpath))) {
+            ret = 5;
+        }
+    }
+    if (ret == 0 && errno != 0) {
+        ret = 9;
+    }
+    if (ret != 0) {
+        fprintf(stderr, "%s: bundle entry %s is %s; refusing\n", HELPER_DISPLAY_NAME,
+                ent ? ent->fts_path : bundle_path,
+                ret == 4 ? "not root-owned" :
+                ret == 5 ? "group/world writable or has an ACL allow entry" : "unreadable");
+    }
+    if (fts) {
+        fts_close(fts);
+    }
+    return ret;
 }
 
 #if defined(IMESSAGE_PRODUCT_BUILD) && defined(__APPLE__)
@@ -576,14 +654,15 @@ int main(int argc, char **argv) {
                 strerror(errno));
         return 9;
     }
-    uid_t bundle_owner = bundle_st.st_uid;
-    if (bundle_owner != current_uid && bundle_owner != 0) {
-        fprintf(stderr,
-                "%s: bundle owner %u is neither current user %u nor root; refusing\n",
-                HELPER_DISPLAY_NAME, (unsigned int)bundle_owner,
-                (unsigned int)current_uid);
+    if (bundle_st.st_uid != 0) {
+        fprintf(stderr, "%s: bundle owner %u is not root; refusing\n",
+                HELPER_DISPLAY_NAME, (unsigned int)bundle_st.st_uid);
         return 4;
     }
+    ret = validate_bundle_ancestors(bundle_path);
+    if (ret != 0) return ret;
+    ret = validate_bundle_tree(bundle_path);
+    if (ret != 0) return ret;
 
     struct passwd *pw = getpwuid(current_uid);
     if (!pw || !pw->pw_dir) {
@@ -646,21 +725,21 @@ int main(int argc, char **argv) {
                       bundle_path, PYTHON_RELPATH);
     if (ret != 0) return ret;
 
-    ret = validate_ownership(helper_py, "helper.py", current_uid, bundle_owner, true, false);
+    ret = validate_ownership(helper_py, "helper.py", true, false);
     if (ret != 0) return ret;
 
-    ret = validate_ownership(send_gate_py, "send_gate.py", current_uid, bundle_owner, true, false);
+    ret = validate_ownership(send_gate_py, "send_gate.py", true, false);
     if (ret != 0) return ret;
 
-    ret = validate_ownership(confirm_helper, "confirm helper", current_uid, bundle_owner, true, true);
+    ret = validate_ownership(confirm_helper, "confirm helper", true, true);
     if (ret != 0) return ret;
 
     if (host_icon_available) {
-        ret = validate_ownership(host_icon, "host icon", current_uid, bundle_owner, true, false);
+        ret = validate_ownership(host_icon, "host icon", true, false);
         if (ret != 0) return ret;
     }
 
-    ret = validate_ownership(python_interp, "Python interpreter", current_uid, bundle_owner, true, true);
+    ret = validate_ownership(python_interp, "Python interpreter", true, true);
     if (ret != 0) return ret;
 
     ret = validate_code_requirement(bundle_path, "app bundle", IMESSAGE_BUNDLE_ID,

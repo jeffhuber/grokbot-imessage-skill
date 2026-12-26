@@ -469,7 +469,9 @@ class WrapperValidationTests(unittest.TestCase):
         source = (REPO_ROOT / "bin" / "imessage_helper.c").read_text()
 
         self.assertIn("static int format_path", source)
-        self.assertIn("bundle_owner != current_uid && bundle_owner != 0", source)
+        self.assertIn("if (bundle_st.st_uid != 0)", source)
+        self.assertIn("ret = validate_bundle_tree(bundle_path);", source)
+        self.assertNotIn("bundle_owner", source)
         for raw_target in (
             "snprintf(bridge_root",
             "snprintf(policy_dir",
@@ -483,8 +485,15 @@ class WrapperValidationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "product bundle runtime is macOS-only")
     @unittest.skipUnless(shutil.which("codesign"), "codesign is required")
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and shutil.which("sudo") is not None
+        and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0,
+        "passwordless sudo is required to build a root-owned bundle",
+    )
     def test_product_validate_only_escapes_json_paths(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="grokbot-json-path-test-") as td:
+        # Bundle ancestors must be root-only or sticky, so avoid the per-user $TMPDIR.
+        with tempfile.TemporaryDirectory(prefix="grokbot-json-path-test-", dir="/private/tmp") as td:
             root = Path(td)
             bundle = root / 'Test "Bridge\\App.app'
             macos = bundle / "Contents" / "MacOS"
@@ -588,12 +597,19 @@ class WrapperValidationTests(unittest.TestCase):
             )
             self.assertEqual(signed.returncode, 0, signed.stderr)
 
-            result = subprocess.run(
-                [str(wrapper), "--product", "openai", "--validate-only"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            subprocess.run(["chmod", "-R", "go-w,go+rX", str(root)], check=True)
+            subprocess.run(["sudo", "-n", "chown", "-R", "0:0", str(root)], check=True)
+            subprocess.run(["sudo", "-n", "chmod", "755", str(root)], check=True)
+            try:
+                result = subprocess.run(
+                    [str(wrapper), "--product", "openai", "--validate-only"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                subprocess.run(["sudo", "-n", "rm", "-rf", str(bundle)], check=True)
+                subprocess.run(["sudo", "-n", "chown", str(os.getuid()), str(root)], check=True)
 
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
@@ -705,102 +721,71 @@ class HardenedInstallerTests(unittest.TestCase):
         self.assertIn("{{BRIDGE_ROOT}}/control/requests", template)
         self.assertNotIn("{{INSTALL_ROOT}}", template)
 
-    def test_allowlist_install_creates_tempfile_in_private_directory(self) -> None:
-        """Tempfile for allowlist install must be in a user-owned private directory."""
-        with tempfile.TemporaryDirectory(prefix="grokbot-allowlist-temp-test-") as td:
-            product_root = Path(td)
-            product_root.chmod(0o700)
-            user_dir = product_root / "users" / str(os.getuid())
-            config_dir = user_dir / "config"
-            config_dir.mkdir(parents=True, mode=0o700)
-            allowlist = config_dir / "allowed_chats.txt"
-            
-            # Track where NamedTemporaryFile creates files
-            temp_locations = []
-            staging_dirs = []
-            original_named_temp = tempfile.NamedTemporaryFile
-            original_mkdtemp = tempfile.mkdtemp
-            
-            def track_tempfile(*args, **kwargs):
-                handle = original_named_temp(*args, **kwargs)
-                temp_locations.append(Path(handle.name).parent)
-                return handle
-            
-            def track_mkdtemp(*args, **kwargs):
-                dir_path = original_mkdtemp(*args, **kwargs)
-                staging_dirs.append(Path(dir_path))
-                return dir_path
-            
-            with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root):
-                with mock.patch.object(tempfile, "NamedTemporaryFile", track_tempfile):
-                    with mock.patch.object(tempfile, "mkdtemp", track_mkdtemp):
-                        # Mock subprocess.run to avoid actually calling sudo
-                        with mock.patch.object(subprocess, "run") as mock_run:
-                            mock_run.return_value = mock.Mock(returncode=0)
-                            try:
-                                configure_allowlist.install_entries(allowlist, ["+14155551234"])
-                            except Exception:
-                                pass  # We're only testing where the temp file was created
-            
-            # Verify a staging directory was created
-            self.assertEqual(len(staging_dirs), 1)
-            staging_dir = staging_dirs[0]
-            
-            # Verify the temp file was created in the staging directory
-            self.assertEqual(len(temp_locations), 1)
-            temp_parent = temp_locations[0]
-            self.assertEqual(temp_parent, staging_dir)
-            
-            # Verify staging directory is NOT the config directory
-            self.assertNotEqual(os.path.realpath(staging_dir), os.path.realpath(config_dir))
-    
-    def test_allowlist_install_works_with_root_owned_parent(self) -> None:
-        """Allowlist install must work when destination parent is root-owned."""
-        with tempfile.TemporaryDirectory(prefix="grokbot-hardened-test-") as td:
-            # Simulate hardened install layout: root-owned parent directory
-            product_root = Path(td)
-            user_dir = product_root / "users" / str(os.getuid())
-            config_dir = user_dir / "config"
-            config_dir.mkdir(parents=True, mode=0o755)
-            allowlist = config_dir / "allowed_chats.txt"
-            
-            # Simulate root-owned parent (we can't actually make it root-owned in tests,
-            # but we can verify the staging directory is separate)
-            staging_dirs = []
-            original_mkdtemp = tempfile.mkdtemp
-            
-            def track_mkdtemp(*args, **kwargs):
-                dir_path = original_mkdtemp(*args, **kwargs)
-                staging_dirs.append(Path(dir_path))
-                return dir_path
-            
-            with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root):
-                with mock.patch.object(tempfile, "mkdtemp", track_mkdtemp):
-                    # Mock subprocess.run to avoid actually calling sudo
-                    with mock.patch.object(subprocess, "run") as mock_run:
-                        mock_run.return_value = mock.Mock(returncode=0)
-                        try:
-                            configure_allowlist.install_entries(allowlist, ["+14155551234"])
-                        except Exception as e:
-                            # Only propagate if it's not a cleanup-related error
-                            if "staging directory" in str(e).lower():
-                                raise
-            
-            # Verify a separate staging directory was created
-            self.assertEqual(len(staging_dirs), 1)
-            staging_dir = staging_dirs[0]
-            
-            # Verify staging directory is NOT the root-owned config directory
-            self.assertNotEqual(staging_dir, config_dir)
-            self.assertNotEqual(staging_dir.parent, config_dir)
-            
-            # Verify staging directory is in /tmp or similar temporary location
-            self.assertTrue(
-                str(staging_dir).startswith("/tmp/") or 
-                str(staging_dir).startswith(str(tempfile.gettempdir())),
-                f"Staging dir {staging_dir} should be in temp location"
-            )
-    
+    def _install_with_fake_sudo(self, tamper: bytes = b"", root_uid=None):
+        calls: list = []
+
+        def fake_run(argv, input=None, **kwargs):
+            calls.append((argv, input))
+            command, args, stdout = argv[1], argv[2:], b""
+            if command == "/usr/bin/mktemp":
+                fd, name = tempfile.mkstemp(prefix=".allowed_chats.", dir=Path(args[0]).parent)
+                os.close(fd)
+                stdout = f"{name}\n".encode()
+            elif command == "/usr/bin/tee":
+                Path(args[0]).write_bytes(input + tamper)
+            elif command == "/bin/mv":
+                os.replace(args[1], args[2])
+            elif command == "/bin/cat":
+                stdout = Path(args[0]).read_bytes()
+            elif command == "/bin/rm":
+                Path(args[-1]).unlink(missing_ok=True)
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout)
+
+        td = tempfile.mkdtemp(prefix="grokbot-allowlist-")
+        self.addCleanup(shutil.rmtree, td)
+        product_root = Path(td).resolve()
+        config_dir = product_root / "users" / str(os.getuid()) / "config"
+        config_dir.mkdir(parents=True)
+        for directory in (product_root, *config_dir.relative_to(product_root).parents):
+            (product_root / directory).chmod(0o755)
+        config_dir.chmod(0o755)
+        allowlist = config_dir / "allowed_chats.txt"
+        uid = os.getuid() if root_uid is None else root_uid
+        with mock.patch.object(configure_allowlist, "PRODUCT_ROOT", product_root), \
+                mock.patch.object(configure_allowlist, "ROOT_UID", uid), \
+                mock.patch.object(configure_allowlist, "_has_acl_allow", return_value=False), \
+                mock.patch.object(subprocess, "run", side_effect=fake_run):
+            try:
+                configure_allowlist.install_entries(allowlist, ["+14155551234"])
+                error = None
+            except RuntimeError as exc:
+                error = exc
+        return allowlist, calls, error
+
+    def test_allowlist_install_never_hands_root_a_user_temp_path(self) -> None:
+        allowlist, calls, error = self._install_with_fake_sudo()
+        expected = configure_allowlist.HEADER + "+14155551234\n"
+        self.assertIsNone(error)
+        self.assertEqual(allowlist.read_text(), expected)
+        self.assertEqual(list(allowlist.parent.iterdir()), [allowlist])
+        self.assertIn((["/usr/bin/sudo", "/usr/bin/tee", mock.ANY], expected.encode()), calls)
+        for argv, _ in calls:
+            self.assertEqual(argv[0], "/usr/bin/sudo")
+            for arg in argv[2:]:
+                self.assertTrue(not arg.startswith("/") or Path(arg).parent == allowlist.parent)
+
+    def test_allowlist_install_rejects_swapped_staged_content(self) -> None:
+        allowlist, calls, error = self._install_with_fake_sudo(tamper=b"evil@example.com\n")
+        self.assertIn("does not match", str(error))
+        self.assertEqual(list(allowlist.parent.iterdir()), [])
+        self.assertNotIn("/bin/mv", [argv[1] for argv, _ in calls])
+
+    @unittest.skipIf(os.getuid() == 0, "needs a non-root test user")
+    def test_allowlist_install_rejects_user_owned_config_dir_before_sudo(self) -> None:
+        allowlist, calls, error = self._install_with_fake_sudo(root_uid=0)
+        self.assertIn(f"{allowlist.parent} must be a root-owned", str(error))
+        self.assertEqual(calls, [])
+
     def test_allowlist_install_rejects_symlinked_parent_path(self) -> None:
         """Allowlist parent validation must reject symlinked PRODUCT_ROOT."""
         with tempfile.TemporaryDirectory(prefix="grokbot-test-") as td:
