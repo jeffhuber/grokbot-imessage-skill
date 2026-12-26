@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #ifdef IMESSAGE_PRODUCT_BUILD
+#include <fts.h>
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach-o/dyld.h>
@@ -175,9 +176,8 @@ static void print_usage(const char *display_name) {
      * 8 = CLI/allowlist usage error, 9 = bundle/home discovery failure,
      * 10 = code signature / seal validation failure.
  */
-static int validate_ownership(const char *path, const char *label, uid_t current_uid,
-                               uid_t bundle_owner, bool reject_symlink,
-                               bool require_executable) {
+static int validate_ownership(const char *path, const char *label,
+                               bool reject_symlink, bool require_executable) {
     struct stat st;
     if (lstat(path, &st) != 0) {
         fprintf(stderr, "%s: %s missing at %s (%s)\n", HELPER_DISPLAY_NAME,
@@ -199,12 +199,9 @@ static int validate_ownership(const char *path, const char *label, uid_t current
                 HELPER_DISPLAY_NAME, label, path);
         return 5;
     }
-    (void)current_uid;
-    if (st.st_uid != bundle_owner && st.st_uid != 0) {
-        fprintf(stderr,
-                "%s: %s %s has uid %u, expected 0 or bundle owner %u; refusing\n",
-                HELPER_DISPLAY_NAME, label, path, (unsigned int)st.st_uid,
-                (unsigned int)bundle_owner);
+    if (st.st_uid != 0) {
+        fprintf(stderr, "%s: %s %s has uid %u, expected root; refusing\n",
+                HELPER_DISPLAY_NAME, label, path, (unsigned int)st.st_uid);
         return 4;
     }
     if (require_executable && !(st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))) {
@@ -218,6 +215,55 @@ static int validate_ownership(const char *path, const char *label, uid_t current
         return 6;
     }
     return 0;
+}
+
+/*
+ * Python re-opens helper.py, send_gate.py and its stdlib by path after the
+ * seal check, so nothing under the bundle may be changeable by the user.
+ */
+static int validate_bundle_tree(const char *bundle_path) {
+    char *roots[] = {(char *)bundle_path, NULL};
+    FTS *fts = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+    if (!fts) {
+        fprintf(stderr, "%s: cannot walk bundle %s (%s)\n", HELPER_DISPLAY_NAME,
+                bundle_path, strerror(errno));
+        return 9;
+    }
+    int ret = 0;
+    FTSENT *ent;
+    while (ret == 0) {
+        errno = 0;
+        ent = fts_read(fts);
+        if (!ent) {
+            if (errno != 0) {
+                fprintf(stderr, "%s: cannot walk bundle %s (%s)\n",
+                        HELPER_DISPLAY_NAME, bundle_path, strerror(errno));
+                ret = 9;
+            }
+            break;
+        }
+        if (ent->fts_info == FTS_DP) {
+            continue;
+        }
+        if (ent->fts_info == FTS_DNR || ent->fts_info == FTS_ERR ||
+            ent->fts_info == FTS_NS) {
+            fprintf(stderr, "%s: cannot inspect %s (%s)\n", HELPER_DISPLAY_NAME,
+                    ent->fts_path, strerror(ent->fts_errno));
+            ret = 9;
+        } else if (ent->fts_statp->st_uid != 0) {
+            fprintf(stderr, "%s: bundle entry %s has uid %u, expected root; refusing\n",
+                    HELPER_DISPLAY_NAME, ent->fts_path,
+                    (unsigned int)ent->fts_statp->st_uid);
+            ret = 4;
+        } else if (!S_ISLNK(ent->fts_statp->st_mode) &&
+                   (ent->fts_statp->st_mode & (S_IWGRP | S_IWOTH))) {
+            fprintf(stderr, "%s: bundle entry %s is group/world writable; refusing\n",
+                    HELPER_DISPLAY_NAME, ent->fts_path);
+            ret = 5;
+        }
+    }
+    fts_close(fts);
+    return ret;
 }
 
 #if defined(IMESSAGE_PRODUCT_BUILD) && defined(__APPLE__)
@@ -576,14 +622,13 @@ int main(int argc, char **argv) {
                 strerror(errno));
         return 9;
     }
-    uid_t bundle_owner = bundle_st.st_uid;
-    if (bundle_owner != current_uid && bundle_owner != 0) {
-        fprintf(stderr,
-                "%s: bundle owner %u is neither current user %u nor root; refusing\n",
-                HELPER_DISPLAY_NAME, (unsigned int)bundle_owner,
-                (unsigned int)current_uid);
+    if (bundle_st.st_uid != 0) {
+        fprintf(stderr, "%s: bundle owner %u is not root; refusing\n",
+                HELPER_DISPLAY_NAME, (unsigned int)bundle_st.st_uid);
         return 4;
     }
+    ret = validate_bundle_tree(bundle_path);
+    if (ret != 0) return ret;
 
     struct passwd *pw = getpwuid(current_uid);
     if (!pw || !pw->pw_dir) {
@@ -646,21 +691,21 @@ int main(int argc, char **argv) {
                       bundle_path, PYTHON_RELPATH);
     if (ret != 0) return ret;
 
-    ret = validate_ownership(helper_py, "helper.py", current_uid, bundle_owner, true, false);
+    ret = validate_ownership(helper_py, "helper.py", true, false);
     if (ret != 0) return ret;
 
-    ret = validate_ownership(send_gate_py, "send_gate.py", current_uid, bundle_owner, true, false);
+    ret = validate_ownership(send_gate_py, "send_gate.py", true, false);
     if (ret != 0) return ret;
 
-    ret = validate_ownership(confirm_helper, "confirm helper", current_uid, bundle_owner, true, true);
+    ret = validate_ownership(confirm_helper, "confirm helper", true, true);
     if (ret != 0) return ret;
 
     if (host_icon_available) {
-        ret = validate_ownership(host_icon, "host icon", current_uid, bundle_owner, true, false);
+        ret = validate_ownership(host_icon, "host icon", true, false);
         if (ret != 0) return ret;
     }
 
-    ret = validate_ownership(python_interp, "Python interpreter", current_uid, bundle_owner, true, true);
+    ret = validate_ownership(python_interp, "Python interpreter", true, true);
     if (ret != 0) return ret;
 
     ret = validate_code_requirement(bundle_path, "app bundle", IMESSAGE_BUNDLE_ID,

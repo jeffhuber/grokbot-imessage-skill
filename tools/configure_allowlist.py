@@ -7,14 +7,13 @@ import argparse
 import os
 import pwd
 import re
-import shutil
 import stat
 import subprocess
-import tempfile
 from pathlib import Path
 
 
 PRODUCT_ROOT = Path("/Library/Application Support/GrokBotIMessage")
+ROOT_UID = 0
 HEADER = "# Root-owned read allowlist. Managed by configure_allowlist.py.\n"
 PHONE_RE = re.compile(r"^[ (]*(?:\+[ (]*)?[0-9][0-9().\- ]*$")
 EMAIL_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+"
@@ -149,76 +148,83 @@ def install_entries(path: Path, entries: list[str]) -> None:
         if parent_canonical != expected_parent_abs:
             raise RuntimeError("allowlist parent directory mismatch")
     
-    # Create temp file in a user-owned private directory to avoid replacement race.
-    # In hardened installs, the allowlist parent is root-owned, so we create a
-    # secure staging directory under /tmp with mode 0o700.
-    temp_dir_path = tempfile.mkdtemp(prefix="grokbot-allowlist-", suffix=".tmp")
-    temp_dir = Path(temp_dir_path)
-    
+    _require_root_owned_dirs(path.parent)
+    content = (
+        HEADER + "".join(f"{entry}\n" for entry in sorted(set(entries), key=str.casefold))
+    ).encode("utf-8")
+    # Root writes a root-owned temp file inside the root-owned config dir from
+    # stdin, so no step hands root a path the user can write or swap.
+    staged = _sudo("/usr/bin/mktemp", str(path.parent / ".allowed_chats.XXXXXX"))
+    staged_path = staged.stdout.decode("utf-8").strip()
+    if os.path.dirname(staged_path) != str(path.parent) or not os.path.basename(
+        staged_path
+    ).startswith(".allowed_chats."):
+        raise RuntimeError("unexpected staging path from mktemp")
+    installed = False
     try:
-        fd = os.open(temp_dir, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            metadata = os.fstat(fd)
-            if metadata.st_uid != os.getuid():
-                raise RuntimeError("staging directory must be owned by current user")
-            if stat.S_IMODE(metadata.st_mode) & 0o077:
-                raise RuntimeError("staging directory must not have group/world permissions")
-        finally:
-            os.close(fd)
-        
-        # Write to a tempfile in the private staging directory
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=temp_dir) as handle:
-            handle.write(HEADER)
-            for entry in sorted(set(entries), key=str.casefold):
-                handle.write(f"{entry}\n")
-            temporary = Path(handle.name)
-        subprocess.run(
-            [
-                "/usr/bin/sudo",
-                "/usr/bin/install",
-                "-o",
-                "root",
-                "-g",
-                "wheel",
-                "-m",
-                "600",
-                str(temporary),
-                str(path),
-            ],
-            check=True,
+        _sudo("/usr/bin/tee", staged_path, input=content)
+        _sudo("/usr/sbin/chown", "root:wheel", staged_path)
+        _sudo("/bin/chmod", "600", staged_path)
+        if _sudo("/bin/cat", staged_path).stdout != content:
+            raise RuntimeError("staged allowlist does not match the requested entries")
+        _sudo("/bin/mv", "-f", staged_path, str(path))
+        installed = True
+        _verify_installed(path, expected_abs)
+        if _sudo("/bin/cat", str(path)).stdout != content:
+            raise RuntimeError("installed allowlist does not match the requested entries")
+        _sudo("/bin/chmod", "-N", str(path))
+        _sudo(
+            "/bin/chmod",
+            "+a",
+            f"user:{pwd.getpwuid(os.getuid()).pw_name} allow read",
+            str(path),
         )
-        
-        # Post-install verification with lstat: must not be a symlink
-        try:
-            metadata = path.lstat()
-            if not stat.S_ISREG(metadata.st_mode):
-                raise RuntimeError("installed allowlist is not a regular file")
-            if os.path.abspath(str(path)) != os.path.realpath(str(path)):
-                raise RuntimeError("installed allowlist is a symlink")
-            # Compare resolved actual path against firmlink-normalized expected path.
-            # Security maintained: expected_abs is from PRODUCT_ROOT constant + firmlink normalize.
-            post_install_canonical = os.path.realpath(str(path.resolve(strict=True)))
-            if post_install_canonical != expected_abs:
-                raise RuntimeError("allowlist was not created at expected location")
-        except OSError as e:
-            raise RuntimeError(f"allowlist verification failed: {e}")
-        
-        subprocess.run(["/usr/bin/sudo", "/bin/chmod", "-N", str(path)], check=True)
-        subprocess.run(
-            [
-                "/usr/bin/sudo",
-                "/bin/chmod",
-                "+a",
-                f"user:{pwd.getpwuid(os.getuid()).pw_name} allow read",
-                str(path),
-            ],
-            check=True,
-        )
+    except BaseException:
+        if installed:
+            # Fail closed: a missing allowlist denies reads.
+            subprocess.run(["/usr/bin/sudo", "/bin/rm", "-f", str(path)], check=False)
+        raise
     finally:
-        try:
-            shutil.rmtree(temp_dir)
-        except OSError:
-            pass
+        if not installed:
+            subprocess.run(["/usr/bin/sudo", "/bin/rm", "-f", staged_path], check=False)
+
+
+def _sudo(*argv: str, input: bytes | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["/usr/bin/sudo", *argv],
+        input=input,
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+
+
+def _require_root_owned_dirs(config_dir: Path) -> None:
+    """Root may only write where the user cannot rename or replace entries."""
+    current = config_dir
+    while True:
+        metadata = current.lstat()
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid != ROOT_UID
+            or metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        ):
+            raise RuntimeError(f"{current} must be a root-owned, non-writable directory")
+        if current == PRODUCT_ROOT:
+            return
+        if current == current.parent:
+            raise RuntimeError("allowlist directory is outside the product root")
+        current = current.parent
+
+
+def _verify_installed(path: Path, expected_abs: str) -> None:
+    try:
+        metadata = path.lstat()
+        if not stat.S_ISREG(metadata.st_mode):
+            raise RuntimeError("installed allowlist is not a regular file")
+        if os.path.realpath(str(path)) != expected_abs:
+            raise RuntimeError("allowlist was not created at expected location")
+    except OSError as exc:
+        raise RuntimeError(f"allowlist verification failed: {exc}")
 
 
 def main() -> int:
