@@ -166,14 +166,15 @@ Sending is confirmation-gated via a two-layer preview/confirm protocol:
 
 **Layer 3: Integrity-preserving AppleScript invocation**
 
-6. After the dialog is confirmed, the helper passes the approved message body
-   directly to `osascript` embedded in the AppleScript code with proper escaping
-   (backslash and double-quote only). This eliminates the tempfile pathname handoff
+6. After the dialog is confirmed, the helper feeds `osascript` a script on stdin
+   that carries the approved body and recipient only as `character id {...}`
+   code-point lists, so user text is never parsed as script source and never
+   appears in process arguments. This eliminates the tempfile pathname handoff
    that existed in earlier versions, closing the TOCTOU race where a malicious
    same-UID process could replace the tempfile between write and AppleScript read.
    The approved body reaches Messages.app integrity-preserved with no mutable
    pathname step — the same Python `text` variable validated in Layer 1 and shown
-   in Layer 2 is embedded in the AppleScript, so transmitted bytes match the
+   in Layer 2 is encoded into the AppleScript, so transmitted bytes match the
    dialog exactly.
 
 This three-layer gate is enforced **helper-side**. A process that writes
