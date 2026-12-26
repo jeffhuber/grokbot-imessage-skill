@@ -150,6 +150,9 @@ def install_entries(path: Path, entries: list[str]) -> None:
             raise RuntimeError("allowlist parent directory mismatch")
     
     _require_root_owned_dirs(path.parent)
+    # mv would drop the staged file inside a directory instead of replacing it.
+    if os.path.lexists(path) and not stat.S_ISREG(path.lstat().st_mode):
+        raise RuntimeError("allowlist path must be a regular file")
     content = HEADER + "".join(f"{e}\n" for e in sorted(set(entries), key=str.casefold))
     content_bytes = content.encode("utf-8")
     # Root stages a root-owned file in the root-owned config dir from stdin, so
