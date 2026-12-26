@@ -1427,7 +1427,8 @@ def is_read_allowed(chat_id: str, sender: str, policy: PrivacyPolicy | list[str]
     if is_blocked(chat_id, sender, resolved):
         return False
     if resolved.mode == "allowlist":
-        return bool(_matches_list(chat_id, sender, resolved.allowlist))
+        # Decide on the chat: an allowlisted sender must not open a group thread.
+        return bool(_matches_list(chat_id, "", resolved.allowlist))
     return True
 
 
@@ -1458,10 +1459,10 @@ def redact(text: str) -> str:
 _AUTO_PATTERNS = re.compile(
     "|".join(
         [
-            r"lyft:.*(requested|on their way|arrived|cancelled)",
-            r"uber:.*(on|arriving|trip)",
-            r"your .*verification code",
-            r"your .*code is",
+            r"lyft:[^\n]{0,80}(requested|on their way|arrived|cancelled)",
+            r"uber:[^\n]{0,80}(on|arriving|trip)",
+            r"your [^\n]{0,80}verification code",
+            r"your [^\n]{0,80}code is",
             r"verification code|one-time password|\botp\b",
             r"actblue|midterms|reelection|\bdonate\b|rush \$\d+",
             r"stop to quit|reply stop",
@@ -1665,15 +1666,10 @@ def validate_service(v: Any) -> str:
 # ---------------------------------------------------------------------------
 # AppleScript shellout (send path only)
 # ---------------------------------------------------------------------------
-def _escape_as_string(s: str) -> str:
-    """Escape a Python string for embedding as an AppleScript string literal.
-
-    AppleScript string literals are double-quoted; only `"` and `\\` need
-    to be escaped (in that order: backslash first to avoid double-escaping).
-    This is used for recipient identifiers and message bodies that have
-    already passed validation (printable Unicode + safe whitespace only).
-    """
-    return s.replace("\\", "\\\\").replace('"', '\\"')
+def _as_text_expr(s: str) -> str:
+    """AppleScript text expression built from `s`'s code points, so user text
+    is never lexed as script source and never appears in osascript argv."""
+    return "(character id {%s})" % ", ".join(str(ord(c)) for c in s)
 
 
 def _run_osascript(script: str, timeout: float = OSASCRIPT_TIMEOUT_S
@@ -2123,7 +2119,9 @@ def action_review(params, conn, contacts, privacy_policy):
     msgs = fetch_messages(conn, cutoff_ns)
     msgs = apply_read_policy(msgs, privacy_policy)
     participants = load_chat_participants(conn)
-    needs_reply, low_priority, skip = classify_chats(msgs, contacts, participants)
+    needs_reply, low_priority, skip = classify_chats(
+        msgs, filter_contacts(contacts, privacy_policy), participants
+    )
     return {
         "days": days,
         "counts": {
@@ -2152,9 +2150,10 @@ def action_search(params, conn, contacts, privacy_policy):
     msgs = apply_read_policy(msgs, privacy_policy)
     # Sort descending by timestamp so newest matches come first.
     msgs.sort(key=lambda x: x["ts_ns"], reverse=True)
+    visible_contacts = filter_contacts(contacts, privacy_policy)
     matches = []
     for m in msgs[:limit]:
-        name = lookup_name(m["chat_id"], m["sender"], contacts)
+        name = lookup_name(m["chat_id"], m["sender"], visible_contacts)
         matches.append(
             {
                 "chat_id": m["chat_id"],
@@ -2444,15 +2443,23 @@ action_status.needs_contacts = False  # type: ignore[attr-defined]
 # Send actions (AppleScript-driven)
 # ---------------------------------------------------------------------------
 def _resolve_contact_name(to: str, contacts: dict[str, str]) -> str:
-    """Best-effort name lookup from phone or email targets.
-
-    Group-chat IDs return "" — not because we couldn't look
-    them up, but because the Contacts-side loader keys on normalized
-    phone numbers and emails only.
+    """Contact name for a send target, only on an exact match: emails by
+    lowercase address, phones by full E.164 number. Group IDs, numbers with an
+    ambiguous country and last-10-digit matches return "" so a foreign number
+    never shows a trusted contact's name.
     """
+    to = (to or "").strip()
+    if "@" in to:
+        return contacts.get(to.lower(), "")
+    want = _phone_e164(to)
+    if not want or _GROUP_ID_RE.fullmatch(to):
+        return ""
+    keys = ["+" + want]
+    if len(want) == 11 and want.startswith("1"):
+        keys.append(want[1:])  # NANP number saved without +1
     return next(
-        (contacts[k] for k in _contact_keys(to) if k in contacts), ""
-    ) or _national_contact_name(to, contacts)
+        (contacts[k] for k in keys if k in contacts and _phone_e164(k) == want), ""
+    )
 
 
 def action_send_preview(params, conn, contacts, privacy_policy):
@@ -2501,15 +2508,10 @@ action_send_preview.needs_db = False  # type: ignore[attr-defined]
 def action_send(params, conn, contacts, privacy_policy):
     """Send an iMessage (or SMS via iPhone relay) via AppleScript.
 
-    The message body is escaped and embedded directly in the AppleScript code,
-    eliminating the tempfile race where a same-UID process could swap the file
-    between write and AppleScript read. validate_send_text rejects control
-    characters (except \\n, \\r, \\t), so the text is printable Unicode plus
-    safe whitespace. _escape_as_string escapes backslash and double-quote for
-    AppleScript string literals.
-
-    Recipient identifiers are also escaped inline as AppleScript string literals
-    after passing validate_send_recipient (≤200 chars, stripped).
+    The script fed to osascript on stdin carries the body and recipient only
+    as `character id {...}` code-point lists (_as_text_expr), so no user text
+    is lexed as AppleScript, none appears in argv, and there is no tempfile a
+    same-UID process could swap.
 
     The `service type` slot is an AppleScript enum, not a string. We pick
     the clause statically from the validated service name so no untrusted
@@ -2556,15 +2558,13 @@ def action_send(params, conn, contacts, privacy_policy):
     else:  # SMS — already validated against _SERVICE_ENUM
         svc_clause = "1st service whose service type = SMS"
 
-    # Pass the body directly in the AppleScript with proper escaping.
-    # This eliminates the tempfile race where a malicious same-UID process
-    # could replace the file between write and read.
     script = (
-        f'set msgBody to "{_escape_as_string(text)}"\n'
-        f'tell application "Messages"\n'
-        f'    set svc to {svc_clause}\n'
-        f'    send msgBody to buddy "{_escape_as_string(to)}" of svc\n'
-        f'end tell\n'
+        f"set msgBody to {_as_text_expr(text)}\n"
+        f"set targetHandle to {_as_text_expr(to)}\n"
+        'tell application "Messages"\n'
+        f"    set svc to {svc_clause}\n"
+        "    send msgBody to buddy targetHandle of svc\n"
+        "end tell\n"
     )
     rc, stdout, stderr = _run_osascript(script)
     if rc != 0:
@@ -2576,7 +2576,7 @@ def action_send(params, conn, contacts, privacy_policy):
     return {
         "sent": {
             "to": to,
-            "resolved_name": _resolve_contact_name(to, contacts),
+            "resolved_name": resolved_name if is_read_allowed(to, to, privacy_policy) else "",
             "service": service,
             "text_length": len(text),
             "sent_at": datetime.now().isoformat(timespec="seconds"),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -129,15 +130,15 @@ class SendConfirmationTests(BridgeDirMixin, unittest.TestCase):
         send.assert_not_called()
 
     def test_osascript_receives_embedded_body_not_tempfile_path(self) -> None:
-        """Regression: verify send embeds body in AppleScript, not via tempfile.
+        """Regression: send carries the body in AppleScript, not via tempfile.
         
         Pre-v1.3.1 wrote body to NamedTemporaryFile and had AppleScript read
         'POSIX file "<path>"', creating a race where same-UID could swap the
-        file. v1.3.1+ embeds the body directly in the AppleScript with proper
-        escaping, closing the race.
+        file. The body now travels as `character id` code points, closing the
+        race and keeping user text out of script source and argv.
         """
         to = "alice@example.com"
-        # Test escaping: double-quote, backslash, and newlines must survive
+        # Double-quote, backslash, and newlines must survive unchanged
         text = 'Hello "World"!\nLine 2 with \\backslash'
         nonce = self._nonce(to, text)
         
@@ -161,14 +162,45 @@ class SendConfirmationTests(BridgeDirMixin, unittest.TestCase):
         self.assertNotIn("/tmp/", script)
         self.assertNotIn("NamedTemporaryFile", script)
         
-        # Must contain the message body embedded with proper escaping
-        # AppleScript escaping: backslash first, then double-quote
-        escaped_text = text.replace("\\", "\\\\").replace('"', '\\"')
-        self.assertIn(f'set msgBody to "{escaped_text}"', script)
-        
-        # Verify the script structure
+        # Body and recipient travel only as code points, never as script text
+        for fragment in ("Hello", "World", "backslash", to):
+            self.assertNotIn(fragment, script)
+        texts = ["".join(chr(int(n)) for n in m.split(","))
+                 for m in re.findall(r"character id \{([0-9, ]+)\}", script)]
+        self.assertEqual(texts, [text, to])
         self.assertIn('tell application "Messages"', script)
-        self.assertIn(f'send msgBody to buddy "{to}"', script)
+        self.assertIn("send msgBody to buddy targetHandle", script)
+
+    def test_send_hides_name_of_recipient_outside_allowlist(self) -> None:
+        to = "+14155551234"
+        policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("+14155559999",), blocklist=())
+        with mock.patch.object(helper, "_run_send_confirmation", return_value=True) as confirm, \
+                mock.patch.object(helper, "_run_osascript", return_value=(0, "", "")):
+            result = helper.action_send(
+                {"to": to, "text": "hi", "send_nonce": self._nonce(to, "hi")},
+                None,
+                {to: "Alice Example"},
+                policy,
+            )
+        self.assertEqual(result["sent"]["resolved_name"], "")
+        self.assertEqual(confirm.call_args.kwargs["resolved_name"], "Alice Example")
+
+    def test_contact_name_requires_exact_e164_match(self) -> None:
+        contacts = {"+15551234567": "Trusted", "5552345678": "Bare NANP", "+447700900123": "UK"}
+        self.assertEqual(helper._resolve_contact_name("+445551234567", contacts), "")
+        self.assertEqual(helper._resolve_contact_name("+445552345678", contacts), "")
+        self.assertEqual(helper._resolve_contact_name("+15551234567", contacts), "Trusted")
+        self.assertEqual(helper._resolve_contact_name("555-234-5678", contacts), "Bare NANP")
+        self.assertEqual(helper._resolve_contact_name("00447700900123", contacts), "UK")
+        self.assertEqual(helper._resolve_contact_name("7700900123", contacts), "")
+
+    def test_automated_patterns_are_linear_time(self) -> None:
+        start = time.monotonic()
+        self.assertFalse(helper.is_automated("+14155551234", "your " * 50000))
+        self.assertFalse(helper._AUTO_PATTERNS.search("your " * 5000 + "lyft:" * 5000))
+        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertTrue(helper.is_automated("+14155551234", "Your Acme verification code: 1234"))
+        self.assertTrue(helper.is_automated("+14155551234", "hi " * 2000 + "your code is 1234"))
 
     def test_confirmation_helper_receives_json_on_stdin(self) -> None:
         completed = mock.Mock(returncode=0, stdout="", stderr="")

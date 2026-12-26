@@ -551,7 +551,7 @@ Or:
 }
 ```
 
-The helper writes `text` to a temporary UTF-8 file, shells out to `/usr/bin/osascript` with a short AppleScript, and deletes the tempfile (even on failure).
+The helper feeds `/usr/bin/osascript` a short AppleScript on stdin that carries `text` and `to` only as `character id {...}` code-point lists, so message content is never parsed as script source and never appears in process arguments.
 
 **Send-gate validation (enforced helper-side):**
 
@@ -614,8 +614,9 @@ chat123456789
 
 Blocked threads are enforced for **both** inbound (read actions) and outbound (`send` actions).
 
-When policy mode is `allowlist`, reads and contact lookup return only handles in
-the allowlist; the blocklist still takes precedence. Hardened installs enforce
+When policy mode is `allowlist`, reads return only chats whose identifier is in
+the allowlist (a listed sender does not open an unlisted group chat), and contact
+lookup returns only listed handles; the blocklist still takes precedence. Hardened installs enforce
 this mode with a root-owned list managed by `configure_allowlist.py`.
 
 ---
