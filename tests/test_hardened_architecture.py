@@ -423,11 +423,7 @@ print(module.ALLOWLIST_PATH)
         self.assertNotIn("blocked@example.com", json.dumps(out["search"]))
         self.assertNotIn("Mallory", json.dumps(out))
 
-    @unittest.expectedFailure
     def test_blocked_handle_absent_from_group_label(self) -> None:
-        # Canonical group_label still falls back to raw handles of every
-        # participant, so a blocked email shows in blocklist mode. Needs a
-        # canonical helper.py follow-up; do not diverge here.
         policy = helper.PrivacyPolicy(mode="blocklist", allowlist=(), blocklist=("blocked@example.com",))
         out = self._read_actions(self._group_msgs("+15551234567"),
                                  {"chat999": ["+15551234567", "blocked@example.com"]}, {}, policy)

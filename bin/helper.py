@@ -876,18 +876,27 @@ def load_chat_participants(
     return out
 
 
-def group_label(participants: list[str], contacts: dict[str, str]) -> str:
+def group_label(
+    participants: list[str],
+    contacts: dict[str, str],
+    privacy_policy: PrivacyPolicy | list[str] | None = None,
+) -> str:
     """Render a friendly group-chat label from a list of handles.
 
     Uses first names when a contact resolves; falls back to the last 4
     digits of a phone ("…4567") or the raw email otherwise. Caps at 3
     named participants with "& N others" suffix so the label fits on
-    one line in the review bucket.
+    one line in the review bucket. When `privacy_policy` is supplied,
+    handles disallowed by the policy are omitted so neither their names
+    nor their raw handles appear in the label.
     """
     if not participants:
         return ""
+    resolved_policy = _coerce_policy(privacy_policy) if privacy_policy is not None else None
     parts: list[str] = []
     for h in participants:
+        if resolved_policy is not None and not is_contact_visible(h, resolved_policy):
+            continue
         name = lookup_name(h, h, contacts)
         if name:
             parts.append(name.split()[0])  # first name only
@@ -896,6 +905,8 @@ def group_label(participants: list[str], contacts: dict[str, str]) -> str:
         else:
             d = re.sub(r"[^0-9]", "", h or "")
             parts.append(f"…{d[-4:]}" if len(d) >= 4 else h)
+    if not parts:
+        return ""
     if len(parts) <= 3:
         return ", ".join(parts)
     return ", ".join(parts[:3]) + f" & {len(parts) - 3} others"
@@ -2042,6 +2053,7 @@ def classify_chats(
     msgs: list[dict],
     contacts: dict[str, str],
     participants: dict[str, list[str]] | None = None,
+    privacy_policy: PrivacyPolicy | list[str] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict]]:
     participants = participants or {}
     chats: dict[str, list[dict]] = defaultdict(list)
@@ -2069,7 +2081,9 @@ def classify_chats(
             # 1:1 with whoever just happened to speak last.
             contact_name = ""
             if not display:
-                display = group_label(participants.get(chat_id, []), contacts)
+                display = group_label(
+                    participants.get(chat_id, []), contacts, privacy_policy
+                )
         else:
             contact_name = lookup_name(chat_id, last["sender"], contacts)
         label = contact_name or display or chat_id
@@ -2120,7 +2134,7 @@ def action_review(params, conn, contacts, privacy_policy):
     msgs = apply_read_policy(msgs, privacy_policy)
     participants = load_chat_participants(conn)
     needs_reply, low_priority, skip = classify_chats(
-        msgs, filter_contacts(contacts, privacy_policy), participants
+        msgs, filter_contacts(contacts, privacy_policy), participants, privacy_policy
     )
     return {
         "days": days,
