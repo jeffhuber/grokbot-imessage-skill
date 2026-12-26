@@ -364,19 +364,70 @@ print(module.ALLOWLIST_PATH)
         # Different phone should not match
         self.assertFalse(helper.is_blocked("chat123", "+14155559999", policy))
 
-    def test_allowlist_formatted_phone_in_group_chat_allows_sender(self) -> None:
-        """Allowlist phone entry must match formatted sender in group chats."""
-        # Allowlist has canonical phone, group chat has formatted sender
-        policy = helper.PrivacyPolicy(
-            mode="allowlist", allowlist=("+14155551234",), blocklist=()
-        )
-        # Group chat ID should not match the phone entry (not in allowlist)
+    def test_allowlisted_sender_does_not_open_unlisted_group_chat(self) -> None:
+        policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("+14155551234",), blocklist=())
+        self.assertTrue(helper.is_read_allowed("+14155551234", "+14155551234", policy))
         self.assertFalse(helper.is_read_allowed("chat123", "", policy))
-        # Formatted sender phone should match the canonical allowlist entry
-        self.assertTrue(helper.is_read_allowed("chat123", "+1-415-555-1234", policy))
-        self.assertTrue(helper.is_read_allowed("chat123", "(415) 555-1234", policy))
-        # Different phone should not match
-        self.assertFalse(helper.is_read_allowed("chat123", "+14155559999", policy))
+        self.assertFalse(helper.is_read_allowed("chat123", "+1-415-555-1234", policy))
+        self.assertFalse(helper.is_read_allowed("chat123", "(415) 555-1234", policy))
+        self.assertFalse(helper.is_read_allowed("+444155551234", "", policy))
+        self.assertFalse(helper.is_read_allowed("4155551234@example.com", "", policy))
+        group_policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("chat123",), blocklist=())
+        self.assertTrue(helper.is_read_allowed("chat123", "+14155559999", group_policy))
+
+    def _group_msgs(self, sender: str) -> list[dict]:
+        return [{"chat_id": "chat999", "sender": sender, "display_name": "",
+                 "ts_ns": 1, "ts": "t", "is_from_me": False, "text": "family dinner tonight?"}]
+
+    def _read_actions(self, msgs, participants, contacts, policy) -> dict:
+        with mock.patch.object(helper, "fetch_messages", side_effect=lambda *a, **k: [dict(m) for m in msgs]), \
+                mock.patch.object(helper, "load_chat_participants", return_value=participants):
+            return {
+                "review": helper.action_review({"days": 1}, None, contacts, policy),
+                "search": helper.action_search({"term": "dinner"}, None, contacts, policy),
+                "chat_history": helper.action_chat_history({"chat": "+15551234567"}, None, contacts, policy),
+            }
+
+    def test_group_messages_hidden_until_group_chat_is_allowlisted(self) -> None:
+        msgs = self._group_msgs("+15551234567")
+        participants = {"chat999": ["+15551234567", "+15552345678"]}
+        contacts = {"+15551234567": "Bob Allowed", "+15552345678": "Carol Hidden"}
+        sender_only = helper.PrivacyPolicy(mode="allowlist", allowlist=("+15551234567",), blocklist=())
+        out = self._read_actions(msgs, participants, contacts, sender_only)
+        self.assertEqual(out["review"]["counts"]["total_messages"], 0)
+        self.assertEqual(out["search"]["match_count"], 0)
+        self.assertEqual(out["chat_history"]["count"], 0)
+        self.assertNotIn("family dinner", json.dumps(out))
+
+        with_group = helper.PrivacyPolicy(
+            mode="allowlist", allowlist=("+15551234567", "chat999"), blocklist=()
+        )
+        out = self._read_actions(msgs, participants, contacts, with_group)
+        self.assertEqual(out["review"]["counts"]["total_messages"], 1)
+        self.assertEqual(out["search"]["match_count"], 1)
+        self.assertEqual(out["chat_history"]["count"], 1)
+        self.assertNotIn("Carol", json.dumps(out))
+
+    def test_review_group_labels_use_only_visible_contacts(self) -> None:
+        policy = helper.PrivacyPolicy(mode="allowlist", allowlist=("chat999",), blocklist=())
+        out = self._read_actions(self._group_msgs("+15552345678"), {"chat999": ["+15552345678"]},
+                                 {"+15552345678": "Bob Secret"}, policy)
+        self.assertNotIn("Bob", json.dumps(out))
+
+    def test_blocked_contact_name_absent_from_review_and_search(self) -> None:
+        policy = helper.PrivacyPolicy(mode="blocklist", allowlist=(), blocklist=("blocked@example.com",))
+        msgs = self._group_msgs("+15551234567") + [dict(self._group_msgs("blocked@example.com")[0], ts_ns=2)]
+        out = self._read_actions(msgs, {"chat999": ["+15551234567", "blocked@example.com"]},
+                                 {"+15551234567": "Bob Visible", "blocked@example.com": "Mallory Blocked"}, policy)
+        self.assertEqual(out["search"]["match_count"], 1)
+        self.assertNotIn("blocked@example.com", json.dumps(out["search"]))
+        self.assertNotIn("Mallory", json.dumps(out))
+
+    def test_blocked_handle_absent_from_group_label(self) -> None:
+        policy = helper.PrivacyPolicy(mode="blocklist", allowlist=(), blocklist=("blocked@example.com",))
+        out = self._read_actions(self._group_msgs("+15551234567"),
+                                 {"chat999": ["+15551234567", "blocked@example.com"]}, {}, policy)
+        self.assertNotIn("blocked@example.com", json.dumps(out["review"]))
 
     def test_disallowed_contact_metadata_is_not_resolved(self) -> None:
         policy = helper.PrivacyPolicy(mode="allowlist", allowlist=(), blocklist=())

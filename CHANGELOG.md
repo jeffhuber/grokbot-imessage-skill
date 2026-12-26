@@ -6,6 +6,11 @@ version reported by the `status` action.
 
 ## Unreleased
 
+- Security: read allowlists decide on the chat, so an allowlisted sender no longer
+  opens unlisted group chats; review labels and send results show only allowed
+  contact names; send dialogs name a contact only on an exact E.164/email match;
+  the osascript send script carries the body and recipient as code points; the
+  automated-message regexes are bounded.
 - Security: The Release workflow now verifies the tag signature against pinned
   maintainer keys in `.github/release-signing-keys.asc` and requires the signed
   tag to point at the exact commit being published.

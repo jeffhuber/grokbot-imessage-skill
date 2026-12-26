@@ -214,8 +214,8 @@ skills. Skip this check when another host injects `SKILL.md` directly.
 ### Read Policy
 
 The hardened install enforces a root-owned, default-deny allowlist.
-Only listed phone numbers, emails, and group IDs can appear in message or contact
-responses. Manage it with `configure_allowlist.py`; a same-user process cannot
+Only chats whose phone number, email, or group ID is listed can appear in message
+or contact responses; listing a person does not open their group chats. Manage it with `configure_allowlist.py`; a same-user process cannot
 broaden it without administrator approval.
 
 The standard install uses `contacts/read_policy.txt` (`blocklist` by default).
